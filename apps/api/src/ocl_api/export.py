@@ -1,26 +1,31 @@
-"""MIG-1: export the extracted parts of one or more books as CSV files for a migration.
+"""MIG-1 / MIG-1b: export the extracted parts of each book as one Excel workbook.
 
 Input: extract directories written by `ocl extract` (each has `<part>.json`, `checks.json` and
-`report.json`). Output: one folder of CSV files, every row keyed by `book` (the source file
-name) and `program_code` (14 digits: the book's own value, else the one at the start of the
-file name). Parts that hold nested lists get a second file (teachers -> teacher_degrees, plan ->
-teaching, mapping -> mapping_plo + mapping_ksec) so each file stays one row per thing.
+`report.json`). Output: one `.xlsx` per book, named after the book's file. Sheet "สรุป" holds
+the book (file, 14-digit program code: the book's own value, else the one at the start of the
+file name), counts per part and check results; "คำอธิบาย" lists every sheet, its rows and what
+one row is; then one sheet per table, one row per thing. Parts that hold nested lists get a
+second sheet (อาจารย์ -> วุฒิอาจารย์, mapping -> Mapping PLO + Mapping KSEC).
 
-Cells: whitespace and line breaks collapse to one space; lists are joined with " | ";
-confidence / page / by / inferred come from each value's `meta`. Files are UTF-8 with a BOM so
-Excel shows Thai. `README.txt` lists every file and column and is written from FILES below, so
-it cannot drift from what is written.
+Every sheet has two header rows: Thai for people, then the key for importing. Cells:
+whitespace and line breaks collapse to one space; lists are joined with " | "; confidence /
+page / by / inferred come from each value's `meta`. Sheets and the guide are written from
+SHEETS below, so the guide cannot drift from what is written.
 """
 
 from __future__ import annotations
 
-import csv
 import json
 import re
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+
+from openpyxl import Workbook
+from openpyxl.cell.cell import ILLEGAL_CHARACTERS_RE
+from openpyxl.styles import Alignment, Font, PatternFill
+from openpyxl.utils import get_column_letter
 
 PARTS = [
     "info", "teachers", "plan", "plo", "ksec", "structure", "modules", "courses", "mapping",
@@ -130,25 +135,7 @@ META = ["confidence", "page", "by", "inferred"]
 KEY = ["book", "program_code"]
 
 
-# ---------------------------------------------------------------- one function per file
-
-
-def rows_info(b: Book) -> Iterator[dict[str, Any]]:
-    fields = (b.parts.get("info") or {}).get("fields") or []
-    values = {f["key"]: cell(b.info.get(f["key"])) for f in fields if f["key"] not in KEY}
-    # program_code is the key column (the book's value, else the file name's); a second
-    # program_code column holding only the book's value would be ambiguous and could be empty
-    yield {**b.key(), "program_code_from": b.program_code_from, **values}
-
-
-def info_columns(books: list[Book]) -> list[str]:
-    """info.csv has one column per info field, in the order the extractor declares them."""
-    cols: list[str] = []
-    for b in books:
-        for f in (b.parts.get("info") or {}).get("fields") or []:
-            if f["key"] not in cols and f["key"] not in KEY:
-                cols.append(f["key"])
-    return KEY + ["program_code_from"] + cols
+# ---------------------------------------------------------------- one function per table
 
 
 def rows_info_fields(b: Book) -> Iterator[dict[str, Any]]:
@@ -469,92 +456,229 @@ def rows_summary(b: Book) -> Iterator[dict[str, Any]]:
 
 
 Rows = Callable[[Book], Iterator[dict[str, Any]]]
-# file -> (row function, columns, what one row is). Order = order in README.txt.
-FILES: dict[str, tuple[Rows, list[str], str]] = {
-    "summary.csv": (rows_summary, KEY + [
-        "program_code_from", "name_th", "level", "faculty", "total_credits", "info_fields_filled",
-        "teachers", "plo", "ksec_codes", "structure_nodes", "modules", "courses", "mapping_rows",
-        "approvals",
-        "checks_pass", "checks_warn", "checks_fail", "llm_provider", "llm_models", "llm_calls",
-        "llm_prompt_tokens", "llm_completion_tokens", "missing_parts"],
-        "1 เล่ม: จำนวนรายการทุกส่วน ผลตรวจ และ LLM ที่ใช้"),
-    "info.csv": (rows_info, [], "1 เล่ม: ค่าของทุกฟิลด์ข้อมูลหลัก (ส่วนที่ 1) เป็นคอลัมน์"),
-    "info_fields.csv": (rows_info_fields, KEY + ["field", "label", "group", "value", *META],
-        "1 ฟิลด์ข้อมูลหลัก พร้อมความมั่นใจและหน้าในเล่ม"),
-    "info_lists.csv": (rows_info_lists, KEY + [
-        "kind", "name", "group", "country", "domestic", *META],
-        "1 วิชาเอก / ความร่วมมือ / อาชีพ (kind)"),
-    "teachers.csv": (rows_teachers, KEY + [
-        "order", "name", "rank", "doctor", "responsible", "group", "highest_level", "degrees",
-        "institutions_text", *META], "1 อาจารย์ (ส่วนที่ 2)"),
-    "teacher_degrees.csv": (rows_teacher_degrees, KEY + [
-        "teacher_order", "teacher", "seq", "degree", "field", "year", "level", "institution"],
-        "1 วุฒิของอาจารย์"),
-    "plan.csv": (rows_plan, KEY + ["plan", "row", "year", "students", *META],
-        "1 ช่องในตารางแผนรับนิสิต (ชั้นปี/รวม/คาดว่าจะสำเร็จ × ปีการศึกษา) ส่วนที่ 3"),
-    "teaching.csv": (rows_teaching, KEY + ["kind", "outcome", "value", *META],
-        "1 รูปแบบการสอน (mode) หรือวิธีสอนต่อผลลัพธ์ (method)"),
-    "plo.csv": (rows_plo, KEY + ["plan", "code", "parent", "text", "other_wording", *META],
-        "1 PLO หรือ Sub-PLO (parent = PLO แม่) ส่วนที่ 4"),
-    "ksec.csv": (rows_ksec, KEY + [
-        "plan", "plo", "plo_group", "code", "category", "subtype", "text", *META],
-        "1 รหัส KSEC ใต้ PLO ส่วนที่ 5"),
-    "structure.csv": (rows_structure, KEY + [
-        "number", "level", "parent", "name", "credits", "is_plan", "path", *META],
-        "1 โหนดของโครงสร้างหลักสูตร (path = ชื่อจากบนลงล่าง) ส่วนที่ 6"),
-    "modules.csv": (rows_modules, KEY + [
-        "number", "name_th", "name_en", "credits", "counted", "group", "major", "course_codes",
-        "description_th", "description_en", *META], "1 ชุดวิชา ส่วนที่ 7"),
-    "courses.csv": (rows_courses, KEY + [
-        "code_th", "code_en", "name_th", "name_en", "credit_text", "credits", "lecture", "lab",
-        "self_study", "group", "module", "prerequisite", "description_th", "description_en",
-        "note", *META], "1 รายวิชา ส่วนที่ 8"),
-    "mapping_plo.csv": (rows_mapping_plo, KEY + [
-        "course_code", "course_name", "group", "plo", *META],
-        "1 คู่ รายวิชา × PLO ที่เล่มทำเครื่องหมาย (Curriculum Mapping 4.1) ส่วนที่ 9"),
-    "mapping_ksec.csv": (rows_mapping_ksec, KEY + [
-        "course_code", "course_name", "group", "column", "ksec_code", *META],
-        "1 คู่ รายวิชา × รหัส KSEC (Curriculum Mapping 4.2)"),
-    "approval.csv": (rows_approval, KEY + [
-        "status", "start_semester", "start_year", "previous_program", "previous_year",
-        "missing_levels", "level_key", "level", "meeting_no", "date", "date_text", "resolution",
-        "pending", *META], "1 มติอนุมัติ พร้อมสถานภาพหลักสูตรของเล่ม ส่วนที่ 10"),
-    "checks.csv": (rows_checks, KEY + ["part", "check", "status", "message"],
-        "1 ผลตรวจความสอดคล้อง (pass / warn / fail / info)"),
+
+
+@dataclass(frozen=True)
+class Sheet:
+    name: str  # Thai, at most 31 characters (Excel's limit)
+    rows: Rows
+    columns: list[str]  # keys; book / program_code are left out: one workbook = one book
+    row_is: str  # what one row is, for the guide sheet
+    labels: dict[str, str] = field(default_factory=dict)  # Thai headers that differ here
+
+
+# Thai header (top row) per key (second row). Sheet.labels overrides where a key means
+# something narrower on that sheet.
+LABELS: dict[str, str] = {
+    "book": "ไฟล์เล่มต้นทาง", "program_code": "รหัสหลักสูตร (14 หลัก)",
+    "program_code_from": "ที่มาของรหัสหลักสูตร", "name_th": "ชื่อ (ไทย)", "name_en": "ชื่อ (อังกฤษ)",
+    "level": "ระดับ", "faculty": "คณะ/หน่วยงาน", "total_credits": "หน่วยกิตรวม",
+    "info_fields_filled": "ฟิลด์ข้อมูลหลักที่มีค่า", "teachers": "จำนวนอาจารย์",
+    "plo": "PLO", "ksec_codes": "จำนวนรหัส KSEC", "structure_nodes": "จำนวนโหนดโครงสร้าง",
+    "modules": "จำนวนชุดวิชา", "courses": "จำนวนรายวิชา",
+    "mapping_rows": "จำนวนรายวิชาใน Curriculum Mapping", "approvals": "จำนวนมติอนุมัติ",
+    "checks_pass": "ผลตรวจ: ผ่าน", "checks_warn": "ผลตรวจ: เตือน", "checks_fail": "ผลตรวจ: ไม่ผ่าน",
+    "llm_provider": "ผู้ให้บริการ AI", "llm_models": "โมเดล AI", "llm_calls": "จำนวนครั้งที่เรียก AI",
+    "llm_prompt_tokens": "token ขาเข้า", "llm_completion_tokens": "token ขาออก",
+    "missing_parts": "ส่วนที่ไม่มีผลสกัด",
+    "confidence": "ความมั่นใจ", "page": "หน้าในเล่ม", "by": "สกัดโดย", "inferred": "ค่าอนุมาน",
+    "field": "ชื่อฟิลด์ (key)", "label": "ชื่อฟิลด์", "group": "กลุ่ม", "value": "ค่า",
+    "kind": "ประเภท", "name": "ชื่อ", "country": "ประเทศ", "domestic": "ในประเทศ",
+    "order": "ลำดับ", "rank": "ตำแหน่งทางวิชาการ", "doctor": "วุฒิปริญญาเอก",
+    "responsible": "อาจารย์ผู้รับผิดชอบหลักสูตร", "highest_level": "วุฒิสูงสุด",
+    "degrees": "คุณวุฒิ", "institutions_text": "สถาบัน (ข้อความในเล่ม)",
+    "teacher_order": "ลำดับอาจารย์", "teacher": "อาจารย์", "seq": "ลำดับวุฒิ", "degree": "คุณวุฒิ",
+    "year": "ปี", "institution": "สถาบัน", "plan": "แผนการศึกษา", "row": "แถว",
+    "students": "จำนวนนิสิต", "outcome": "ผลลัพธ์การเรียนรู้", "code": "รหัส", "parent": "อยู่ใต้",
+    "text": "ข้อความ", "other_wording": "ถ้อยคำอื่นในเล่ม", "plo_group": "กลุ่ม PLO",
+    "category": "หมวด (K/S/E/C)", "subtype": "ประเภทย่อย", "number": "เลขที่",
+    "credits": "หน่วยกิต", "is_plan": "เป็นแผนการศึกษา", "path": "ตำแหน่งในโครงสร้าง",
+    "counted": "นับหน่วยกิต", "major": "วิชาเอก", "course_codes": "รหัสรายวิชาในชุด",
+    "description_th": "คำอธิบาย (ไทย)", "description_en": "คำอธิบาย (อังกฤษ)",
+    "code_th": "รหัสวิชา (ไทย)", "code_en": "รหัสวิชา (อังกฤษ)", "credit_text": "หน่วยกิต (ตามเล่ม)",
+    "lecture": "ชั่วโมงบรรยาย", "lab": "ชั่วโมงปฏิบัติ", "self_study": "ชั่วโมงศึกษาด้วยตนเอง",
+    "module": "ชุดวิชา", "prerequisite": "วิชาบังคับก่อน", "note": "หมายเหตุ",
+    "course_code": "รหัสวิชา", "course_name": "ชื่อวิชา", "column": "คอลัมน์ในตาราง",
+    "ksec_code": "รหัส KSEC", "status": "สถานภาพหลักสูตร",
+    "start_semester": "ภาคการศึกษาที่เริ่มใช้", "start_year": "ปีการศึกษาที่เริ่มใช้",
+    "previous_program": "หลักสูตรเดิม", "previous_year": "ปีของหลักสูตรเดิม",
+    "missing_levels": "ระดับอนุมัติที่ยังไม่พบ", "level_key": "ระดับการอนุมัติ (key)",
+    "meeting_no": "ครั้งที่ประชุม", "date": "วันที่ (ค.ศ.)", "date_text": "วันที่ (ตามเล่ม)",
+    "resolution": "มติ", "pending": "รอดำเนินการ", "part": "ส่วน", "check": "รายการตรวจ",
+    "message": "รายละเอียด", "item": "หัวข้อ (key)", "sheet": "sheet", "rows": "จำนวนแถว",
+    "row_is": "1 แถวคือ",
 }  # fmt: skip
 
+SUMMARY = "สรุป"
+GUIDE = "คำอธิบาย"
+SUMMARY_COLUMNS = ["label", "item", "value"]
+SUMMARY_LABELS = {"label": "หัวข้อ", "level": "ระดับปริญญา", "plo": "จำนวน PLO"}
+GUIDE_COLUMNS = ["sheet", "rows", "row_is"]
 
-def export(paths: Iterable[str | Path], out_dir: str | Path) -> dict[str, int]:
-    """Write every file in FILES for the books under `paths`; returns rows written per file."""
-    books = [load_book(d) for d in find_extract_dirs(paths)]
-    out = Path(out_dir)
-    out.mkdir(parents=True, exist_ok=True)
-    counts: dict[str, int] = {}
-    for name, (rows_of, cols, _) in FILES.items():
-        columns = info_columns(books) if name == "info.csv" else cols
-        rows = [r for b in books for r in rows_of(b)]
-        with (out / name).open("w", encoding="utf-8-sig", newline="") as f:
-            w = csv.DictWriter(f, fieldnames=columns, extrasaction="raise")
-            w.writeheader()
-            w.writerows(rows)
-        counts[name] = len(rows)
-    (out / "README.txt").write_text(readme(books, counts), encoding="utf-8")
+SHEETS: list[Sheet] = [
+    Sheet("ข้อมูลหลัก", rows_info_fields, ["label", "field", "group", "value", *META],
+          "1 ฟิลด์ข้อมูลหลัก (ส่วนที่ 1) พร้อมความมั่นใจและหน้าในเล่ม"),
+    Sheet("วิชาเอก ความร่วมมือ อาชีพ", rows_info_lists,
+          ["kind", "name", "group", "country", "domestic", *META],
+          "1 วิชาเอก / ความร่วมมือ / อาชีพ (ดูคอลัมน์ประเภท)"),
+    Sheet("อาจารย์", rows_teachers, [
+        "order", "name", "rank", "doctor", "responsible", "group", "highest_level", "degrees",
+        "institutions_text", *META], "1 อาจารย์ (ส่วนที่ 2)",
+          {"name": "ชื่อ-สกุล", "group": "กลุ่มอาจารย์"}),
+    Sheet("วุฒิอาจารย์", rows_teacher_degrees, [
+        "teacher_order", "teacher", "seq", "degree", "field", "year", "level", "institution"],
+          "1 วุฒิของอาจารย์", {"field": "สาขาวิชา", "year": "ปีที่สำเร็จ", "level": "ระดับวุฒิ"}),
+    Sheet("แผนรับนิสิต", rows_plan, ["plan", "row", "year", "students", *META],
+          "1 ช่องในตารางแผนรับนิสิต (ชั้นปี/รวม/คาดว่าจะสำเร็จ × ปีการศึกษา) ส่วนที่ 3",
+          {"row": "ชั้นปี/แถว", "year": "ปีการศึกษา"}),
+    Sheet("รูปแบบและวิธีสอน", rows_teaching, ["kind", "outcome", "value", *META],
+          "1 รูปแบบการสอน (mode) หรือวิธีสอนต่อผลลัพธ์ (method)", {"value": "รูปแบบ/วิธีสอน"}),
+    Sheet("PLO", rows_plo, ["plan", "code", "parent", "text", "other_wording", *META],
+          "1 PLO หรือ Sub-PLO ส่วนที่ 4", {"code": "รหัส PLO", "parent": "PLO แม่"}),
+    Sheet("KSEC", rows_ksec, [
+        "plan", "plo", "plo_group", "code", "category", "subtype", "text", *META],
+          "1 รหัส KSEC ใต้ PLO ส่วนที่ 5", {"code": "รหัส KSEC"}),
+    Sheet("โครงสร้างหลักสูตร", rows_structure, [
+        "number", "level", "parent", "name", "credits", "is_plan", "path", *META],
+          "1 หมวด/กลุ่มในโครงสร้างหลักสูตร ส่วนที่ 6",
+          {"level": "ชั้นในโครงสร้าง", "parent": "เลขที่ของหมวดแม่", "name": "ชื่อหมวด/กลุ่ม"}),
+    Sheet("ชุดวิชา", rows_modules, [
+        "number", "name_th", "name_en", "credits", "counted", "group", "major", "course_codes",
+        "description_th", "description_en", *META], "1 ชุดวิชา ส่วนที่ 7",
+          {"number": "ชุดที่", "group": "กลุ่มวิชา"}),
+    Sheet("รายวิชา", rows_courses, [
+        "code_th", "code_en", "name_th", "name_en", "credit_text", "credits", "lecture", "lab",
+        "self_study", "group", "module", "prerequisite", "description_th", "description_en",
+        "note", *META], "1 รายวิชา ส่วนที่ 8", {"group": "หมวด/กลุ่มวิชา"}),
+    Sheet("Mapping PLO", rows_mapping_plo, [
+        "course_code", "course_name", "group", "plo", *META],
+          "1 คู่ รายวิชา × PLO ที่เล่มทำเครื่องหมาย (Curriculum Mapping 4.1) ส่วนที่ 9",
+          {"group": "หมวด/กลุ่มวิชา"}),
+    Sheet("Mapping KSEC", rows_mapping_ksec, [
+        "course_code", "course_name", "group", "column", "ksec_code", *META],
+          "1 คู่ รายวิชา × รหัส KSEC (Curriculum Mapping 4.2)", {"group": "หมวด/กลุ่มวิชา"}),
+    Sheet("การอนุมัติ", rows_approval, [
+        "status", "start_semester", "start_year", "previous_program", "previous_year",
+        "missing_levels", "level_key", "level", "meeting_no", "date", "date_text", "resolution",
+        "pending", *META], "1 มติอนุมัติ พร้อมสถานภาพหลักสูตร ส่วนที่ 10",
+          {"level": "ระดับการอนุมัติ"}),
+    Sheet("ผลตรวจ", rows_checks, ["part", "check", "status", "message"],
+          "1 ผลตรวจความสอดคล้อง (pass / warn / fail / info)", {"status": "ผล"}),
+]  # fmt: skip
+
+# columns whose text runs long: fixed width and wrapped
+WRAP = {
+    "description_th", "description_en", "text", "message", "value", "institutions_text",
+    "degrees", "path", "other_wording", "course_codes", "resolution", "name", "name_th",
+    "name_en", "course_name", "teacher", "label", "row_is",
+}  # fmt: skip
+_BAD_NAME = re.compile(r'[\\/:*?"<>|\[\]]')
+_HEAD_FILL = PatternFill("solid", fgColor="DDE7F3")
+_KEY_FILL = PatternFill("solid", fgColor="F2F2F2")
+_FILLS = {
+    "low": PatternFill("solid", fgColor="FCE4D6"),  # confidence low
+    "fail": PatternFill("solid", fgColor="F8CBAD"),
+    "warn": PatternFill("solid", fgColor="FFF2CC"),
+}
+
+
+def workbook_name(book: Book) -> str:
+    """The book's own file name with .xlsx (it starts with the 14-digit code)."""
+    stem = Path(book.source).stem or book.program_code or "book"
+    return _BAD_NAME.sub("_", stem).strip() + ".xlsx"
+
+
+def _value(v: Any) -> Any:
+    """A cell value Excel keeps as is: no control characters, text never read as a formula."""
+    if v == "" or v is None:
+        return None
+    if isinstance(v, str):
+        return ILLEGAL_CHARACTERS_RE.sub("", v)
+    return v
+
+
+def _write_table(
+    ws: Any, columns: list[str], rows: list[dict[str, Any]], labels: dict[str, str]
+) -> None:
+    ws.append([labels.get(c) or LABELS[c] for c in columns])
+    ws.append(columns)
+    for r in rows:
+        ws.append([_value(r.get(c)) for c in columns])
+    for cell_ in ws[1]:
+        cell_.font = Font(bold=True)
+        cell_.fill = _HEAD_FILL
+        cell_.alignment = Alignment(wrap_text=True, vertical="top")
+    for cell_ in ws[2]:
+        cell_.font = Font(italic=True, color="595959", size=9)
+        cell_.fill = _KEY_FILL
+    top, wrapped = Alignment(vertical="top"), Alignment(wrap_text=True, vertical="top")
+    for row in ws.iter_rows(min_row=3):
+        for c, cell_ in zip(columns, row, strict=True):
+            # every cell at the top: a wrapped description makes its row tall
+            cell_.alignment = wrapped if c in WRAP else top
+            if isinstance(cell_.value, str):
+                cell_.data_type = "s"  # "=..." stays text, never a formula
+            fill = _FILLS.get(cell_.value) if c in ("confidence", "status") else None
+            if fill is not None:
+                cell_.fill = fill
+    for i, c in enumerate(columns, 1):
+        texts = [str(labels.get(c) or LABELS[c])] + [str(r.get(c) or "") for r in rows]
+        width = 50 if c in WRAP else min(max(max(map(len, texts)) + 2, 8), 40)
+        ws.column_dimensions[get_column_letter(i)].width = width
+    ws.freeze_panes = "A3"
+    ws.auto_filter.ref = f"A2:{get_column_letter(len(columns))}{max(ws.max_row, 2)}"
+
+
+def write_workbook(book: Book, path: str | Path) -> dict[str, int]:
+    """One workbook for one book: สรุป, คำอธิบาย, then one sheet per table. Returns rows per sheet."""
+    wb = Workbook()
+    summary = next(rows_summary(book))
+    ws = wb.active
+    ws.title = SUMMARY
+    labels = {**LABELS, **SUMMARY_LABELS}
+    _write_table(
+        ws,
+        SUMMARY_COLUMNS,
+        [{"label": labels[k], "item": k, "value": v} for k, v in summary.items()],
+        SUMMARY_LABELS,
+    )
+    guide = wb.create_sheet(GUIDE)
+    counts: dict[str, int] = {SUMMARY: len(summary)}
+    guide_rows = []
+    for sheet in SHEETS:
+        rows = list(sheet.rows(book))
+        _write_table(wb.create_sheet(sheet.name), sheet.columns, rows, sheet.labels)
+        counts[sheet.name] = len(rows)
+        guide_rows.append({"sheet": sheet.name, "rows": len(rows), "row_is": sheet.row_is})
+    guide_rows.append(
+        {
+            "sheet": "(ทุก sheet)",
+            "rows": None,
+            "row_is": "แถว 1 = ชื่อคอลัมน์ภาษาไทย · แถว 2 = key สำหรับนำเข้าระบบ · ค่าที่เป็นรายการคั่นด้วย "
+            "' | ' · ความมั่นใจ/หน้าในเล่ม/สกัดโดย (parser หรือ llm)/ค่าอนุมาน มาจากตัวสกัด · "
+            "สีส้ม = ความมั่นใจต่ำ · สีแดง = ผลตรวจไม่ผ่าน · สีเหลือง = เตือน",
+        }
+    )
+    _write_table(guide, GUIDE_COLUMNS, guide_rows, {})
+    counts[GUIDE] = len(guide_rows)
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    wb.save(path)
     return counts
 
 
-def readme(books: list[Book], counts: dict[str, int]) -> str:
-    lines = [
-        "ผลสกัดเล่มหลักสูตร (OCL Agent · ocl export)",
-        f"เล่ม {len(books)} · ทุกแถวมี book (ชื่อไฟล์ต้นทาง) และ program_code (รหัส 14 หลัก)",
-        "ไฟล์เป็น UTF-8 (BOM) · ค่าที่เป็นรายการคั่นด้วย ' | ' · "
-        "confidence/page/by/inferred = ความมั่นใจ หน้าในเล่ม ผู้สกัด (parser/llm) ค่าที่อนุมาน",
-        "",
-    ]
-    for name, (_, cols, what) in FILES.items():
-        columns = info_columns(books) if name == "info.csv" else cols
-        lines.append(f"{name} · {counts.get(name, 0)} แถว · {what}")
-        lines.append("  " + ", ".join(columns))
-    return "\n".join(lines) + "\n"
+def export(paths: Iterable[str | Path], out_dir: str | Path) -> dict[str, dict[str, int]]:
+    """One workbook per book under `paths`; returns {file name: rows per sheet}."""
+    out = Path(out_dir)
+    written: dict[str, dict[str, int]] = {}
+    for d in find_extract_dirs(paths):
+        book = load_book(d)
+        name = workbook_name(book)
+        stem, n = name[: -len(".xlsx")], 2
+        while name in written:  # two books with the same file name
+            name, n = f"{stem}-{n}.xlsx", n + 1
+        written[name] = write_workbook(book, out / name)
+    return written
 
 
 def _json(p: Path) -> Any:

@@ -1,13 +1,23 @@
-"""MIG-1 `ocl export`: extract dirs -> one CSV per part, every row keyed by book and code."""
+"""MIG-1b `ocl export`: extract dirs -> one Excel workbook per book, Thai sheets, 2 header rows."""
 
 from __future__ import annotations
 
-import csv
 import json
 from pathlib import Path
 
+from openpyxl import load_workbook
+
 from ocl_api.cli import main
-from ocl_api.export import FILES, export, find_extract_dirs, load_book
+from ocl_api.export import (
+    GUIDE,
+    LABELS,
+    SHEETS,
+    SUMMARY,
+    export,
+    find_extract_dirs,
+    load_book,
+    workbook_name,
+)
 
 META = {
     "confidence": "high",
@@ -98,80 +108,117 @@ def _write(d: Path, source: str, *, code: str | None, courses: int, llm: bool = 
     (d / "report.json").write_text(json.dumps(report, ensure_ascii=False), encoding="utf-8")
 
 
-def _read(p: Path) -> list[dict[str, str]]:
-    with p.open(encoding="utf-8-sig", newline="") as f:
-        return list(csv.DictReader(f))
+def _sheet(path: Path, name: str) -> tuple[list, list, list[dict]]:
+    """(Thai header row, key row, data rows as {key: value}) of one sheet."""
+    ws = load_workbook(path)[name]
+    rows = list(ws.iter_rows(values_only=True))
+    keys = list(rows[1])
+    return list(rows[0]), keys, [dict(zip(keys, r, strict=True)) for r in rows[2:]]
 
 
-def test_export_writes_one_row_per_item_for_every_part(tmp_path: Path) -> None:
-    _write(tmp_path / "run" / "a" / "extract", "25550091103937_41216601_วท.บ. ก.pdf", code=None, courses=3, llm=True)  # fmt: skip
+A = "25550091103937_41216601_วท.บ. ก.pdf"
+
+
+def test_one_workbook_per_book_with_one_sheet_per_table(tmp_path: Path) -> None:
+    _write(tmp_path / "run" / "a" / "extract", A, code=None, courses=3, llm=True)
     _write(tmp_path / "run" / "b" / "extract", "เล่ม ข.pdf", code="25490091111963", courses=2)
     # a parser-only copy next to a book is not a second book
     _write(tmp_path / "run" / "b" / "extract-llm", "เล่ม ข.pdf", code="25490091111963", courses=9)
 
-    out = tmp_path / "csv"
-    counts = export([tmp_path / "run"], out)
+    written = export([tmp_path / "run"], tmp_path / "xlsx")
 
-    assert set(counts) == set(FILES)
+    assert sorted(written) == ["25550091103937_41216601_วท.บ. ก.xlsx", "เล่ม ข.xlsx"]
+    assert sorted(p.name for p in (tmp_path / "xlsx").iterdir()) == sorted(written)
+    a = tmp_path / "xlsx" / "25550091103937_41216601_วท.บ. ก.xlsx"
+    wb = load_workbook(a)
+    assert wb.sheetnames == [SUMMARY, GUIDE] + [s.name for s in SHEETS]
+    assert all(len(n) <= 31 for n in wb.sheetnames)  # Excel's limit
     expected = {
-        "summary.csv": 2, "info.csv": 2, "info_fields.csv": 6, "info_lists.csv": 4,
-        "teachers.csv": 2, "teacher_degrees.csv": 4, "plan.csv": 8, "teaching.csv": 6,
-        "plo.csv": 4, "ksec.csv": 2, "structure.csv": 4, "modules.csv": 2, "courses.csv": 5,
-        "mapping_plo.csv": 4, "mapping_ksec.csv": 6, "approval.csv": 2, "checks.csv": 4,
+        "ข้อมูลหลัก": 3, "วิชาเอก ความร่วมมือ อาชีพ": 2, "อาจารย์": 1, "วุฒิอาจารย์": 2,
+        "แผนรับนิสิต": 4, "รูปแบบและวิธีสอน": 3, "PLO": 2, "KSEC": 1, "โครงสร้างหลักสูตร": 2,
+        "ชุดวิชา": 1, "รายวิชา": 3, "Mapping PLO": 2, "Mapping KSEC": 3, "การอนุมัติ": 1,
+        "ผลตรวจ": 2,
     }  # fmt: skip
-    assert counts == expected
     for name, n in expected.items():
-        assert (out / name).read_bytes().startswith(b"\xef\xbb\xbf"), name  # Excel reads Thai
-        assert len(_read(out / name)) == n, name
+        assert written[a.name][name] == n, name
+        assert len(_sheet(a, name)[2]) == n, name
 
-    summary = {r["book"]: r for r in _read(out / "summary.csv")}
-    a = summary["25550091103937_41216601_วท.บ. ก.pdf"]
-    assert a["program_code"] == "25550091103937"  # no code in the book: taken from the file name
-    assert (a["courses"], a["checks_pass"], a["checks_warn"], a["llm_calls"]) == (
-        "3",
-        "1",
-        "1",
-        "2",
-    )
-    assert (a["llm_provider"], a["llm_models"], a["total_credits"]) == ("gemini", "gemini-x", "120")
-    assert summary["เล่ม ข.pdf"]["program_code"] == "25490091111963"
+    # every sheet: Thai header on top, keys below; one book per file, so no book/code columns
+    for sheet in SHEETS:
+        thai, keys, _ = _sheet(a, sheet.name)
+        assert keys == sheet.columns and "book" not in keys
+        assert thai == [sheet.labels.get(k) or LABELS[k] for k in keys]
+        assert all(any("฀" <= ch <= "๿" for ch in t) or t.isupper() for t in thai), thai
+    ws = wb["รายวิชา"]
+    assert ws.freeze_panes == "A3" and ws.auto_filter.ref.startswith("A2:")
+    assert ws["A1"].font.bold and ws["A2"].value == "code_th"
 
-    info = _read(out / "info.csv")
-    # one program_code column only (the key); where it came from is said next to it
-    assert list(info[0]) == ["book", "program_code", "program_code_from", "name_th", "program_categories"]  # fmt: skip
-    assert [(r["program_code"], r["program_code_from"]) for r in info] == [
-        ("25550091103937", "file name"),
-        ("25490091111963", "book"),
-    ]
-    assert info[0]["name_th"] == "หลักสูตร วิทยาศาสตรบัณฑิต ทดสอบ"  # whitespace collapsed
-    assert info[0]["program_categories"] == "วิชาการ | เต็มเวลา"  # lists joined
-    fields = {r["field"]: r for r in _read(out / "info_fields.csv") if r["book"] == "เล่ม ข.pdf"}
-    assert (fields["name_th"]["confidence"], fields["name_th"]["page"]) == ("high", "7")
+    summary = {r["item"]: r["value"] for r in _sheet(a, SUMMARY)[2]}
+    assert summary["program_code"] == "25550091103937"  # not in the book: taken from the file name
+    assert (summary["program_code_from"], summary["book"]) == ("file name", A)
+    assert (summary["courses"], summary["checks_pass"], summary["llm_calls"]) == (3, 1, 2)
+    b = {r["item"]: r["value"] for r in _sheet(tmp_path / "xlsx" / "เล่ม ข.xlsx", SUMMARY)[2]}
+    assert (b["program_code"], b["program_code_from"]) == ("25490091111963", "book")
 
-    plo = _read(out / "plo.csv")
-    assert [(r["code"], r["parent"]) for r in plo[:2]] == [("PLO1", ""), ("PLO1.1", "PLO1")]
-    assert plo[0]["other_wording"] == "อีกแบบ"
-    structure = _read(out / "structure.csv")
-    assert structure[1]["path"] == "หมวดศึกษาทั่วไป > กลุ่มภาษา" and structure[1]["parent"] == "1"
-    degrees = _read(out / "teacher_degrees.csv")
-    assert [d["seq"] for d in degrees[:2]] == ["1", "2"]
-    assert "วท.บ. (เคมี), 2540 – มศว" in _read(out / "teachers.csv")[0]["degrees"]
-    assert {r["row"] for r in _read(out / "plan.csv")} == {"ชั้นปีที่ 1", "รวม"}
-    assert _read(out / "checks.csv")[1]["message"] == "ควร ตรวจ"
-    assert _read(out / "approval.csv")[0]["date"] == "2023-01-01"
+    guide = {r["sheet"]: r["rows"] for r in _sheet(a, GUIDE)[2]}
+    assert {k: v for k, v in guide.items() if k in expected} == expected
 
-    readme = (out / "README.txt").read_text(encoding="utf-8")
-    for name, n in expected.items():
-        assert f"{name} · {n} แถว" in readme, name
+    info = {r["field"]: r for r in _sheet(a, "ข้อมูลหลัก")[2]}
+    assert info["name_th"]["value"] == "หลักสูตร วิทยาศาสตรบัณฑิต ทดสอบ"  # whitespace collapsed
+    assert info["program_categories"]["value"] == "วิชาการ | เต็มเวลา"  # lists joined
+    assert (info["name_th"]["confidence"], info["name_th"]["page"]) == ("high", 7)
+    plo = _sheet(a, "PLO")[2]
+    assert [(r["code"], r["parent"]) for r in plo] == [("PLO1", None), ("PLO1.1", "PLO1")]
+    assert _sheet(a, "โครงสร้างหลักสูตร")[2][1]["path"] == "หมวดศึกษาทั่วไป > กลุ่มภาษา"
+    assert _sheet(a, "ผลตรวจ")[2][1]["message"] == "ควร ตรวจ"
+
+
+def test_cells_stay_text_and_lose_control_characters(tmp_path: Path) -> None:
+    d = tmp_path / "x" / "extract"
+    _write(d, "x.pdf", code="1" * 14, courses=1)
+    j = json.loads((d / "courses.json").read_text(encoding="utf-8"))
+    j["data"]["courses"][0]["name_th"] = '=HYPERLINK("http://x")'
+    j["data"]["courses"][0]["description_th"] = "ข้อความ\x08เพี้ยน\x1c"
+    (d / "courses.json").write_text(json.dumps(j, ensure_ascii=False), encoding="utf-8")
+    export([d], tmp_path / "o")
+    ws = load_workbook(tmp_path / "o" / "x.xlsx")["รายวิชา"]
+    keys = [c.value for c in ws[2]]
+    name = ws.cell(3, keys.index("name_th") + 1)
+    assert name.data_type == "s" and name.value == '=HYPERLINK("http://x")'  # not a formula
+    assert ws.cell(3, keys.index("description_th") + 1).value == "ข้อความเพี้ยน"
+
+
+def test_low_confidence_and_failed_checks_are_coloured(tmp_path: Path) -> None:
+    d = tmp_path / "x" / "extract"
+    _write(d, "x.pdf", code="1" * 14, courses=1)
+    j = json.loads((d / "courses.json").read_text(encoding="utf-8"))
+    j["data"]["courses"][0]["meta"] = {**META, "confidence": "low"}
+    (d / "courses.json").write_text(json.dumps(j, ensure_ascii=False), encoding="utf-8")
+    checks = [{"key": "k", "status": "fail", "message": "m", "part": "plo"}]
+    (d / "checks.json").write_text(json.dumps(checks), encoding="utf-8")
+    export([d], tmp_path / "o")
+    wb = load_workbook(tmp_path / "o" / "x.xlsx")
+    ws = wb["รายวิชา"]
+    conf = ws.cell(3, [c.value for c in ws[2]].index("confidence") + 1)
+    assert conf.value == "low" and conf.fill.fgColor.rgb.endswith("FCE4D6")
+    ws = wb["ผลตรวจ"]
+    status = ws.cell(3, [c.value for c in ws[2]].index("status") + 1)
+    assert status.value == "fail" and status.fill.fgColor.rgb.endswith("F8CBAD")
+
+
+def test_workbook_names_are_safe_and_unique(tmp_path: Path) -> None:
+    _write(tmp_path / "r1" / "extract", "ก/ข:ค?.pdf", code="1" * 14, courses=1)
+    _write(tmp_path / "r2" / "extract", "ก/ข:ค?.pdf", code="2" * 14, courses=1)
+    assert workbook_name(load_book(tmp_path / "r1" / "extract")) == "ข_ค_.xlsx"
+    written = export([tmp_path / "r1" / "extract", tmp_path / "r2" / "extract"], tmp_path / "o")
+    assert sorted(written) == ["ข_ค_-2.xlsx", "ข_ค_.xlsx"]
 
 
 def test_find_extract_dirs_takes_a_dir_as_is_and_skips_copies(tmp_path: Path) -> None:
     _write(tmp_path / "x" / "extract", "x.pdf", code="1" * 14, courses=1)
     _write(tmp_path / "x" / "extract-parser", "x.pdf", code="1" * 14, courses=1)
     assert find_extract_dirs([tmp_path]) == [tmp_path / "x" / "extract"]
-    assert find_extract_dirs([tmp_path / "x" / "extract-parser"]) == [
-        tmp_path / "x" / "extract-parser"
-    ]
+    assert find_extract_dirs([tmp_path / "x" / "extract-parser"]) == [tmp_path / "x" / "extract-parser"]  # fmt: skip
     assert find_extract_dirs([tmp_path / "x" / "extract", tmp_path]) == [tmp_path / "x" / "extract"]
     assert load_book(tmp_path / "x" / "extract").source == "x.pdf"
 
@@ -179,5 +226,7 @@ def test_find_extract_dirs_takes_a_dir_as_is_and_skips_copies(tmp_path: Path) ->
 def test_cli_export(tmp_path: Path, capsys) -> None:
     _write(tmp_path / "b" / "extract", "b.pdf", code="2" * 14, courses=4)
     assert main(["export", str(tmp_path / "b" / "extract"), "--out", str(tmp_path / "o")]) == 0
-    assert "courses.csv: 4" in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert "1 workbook(s)" in out and "b.xlsx" in out and "รายวิชา 4" in out
+    assert (tmp_path / "o" / "b.xlsx").is_file()
     assert main(["export", str(tmp_path / "empty"), "--out", str(tmp_path / "o2")]) == 2

@@ -71,10 +71,10 @@ def cmd_export(args: argparse.Namespace) -> int:
     if not dirs:
         print("no extract dirs found (need checks.json and info.json)", file=sys.stderr)
         return 2
-    counts = export(dirs, args.out)
-    print(f"{len(dirs)} book(s) -> {args.out}")
-    for name, n in counts.items():
-        print(f"  {name}: {n}")
+    written = export(dirs, args.out)
+    print(f"{len(written)} workbook(s) -> {args.out}")
+    for name, sheets in written.items():
+        print(f"  {name}: " + " · ".join(f"{s} {n}" for s, n in sheets.items()))
     return 0
 
 
@@ -306,14 +306,14 @@ def main(argv: list[str] | None = None) -> int:
     g.set_defaults(func=cmd_golden)
 
     x = sub.add_parser(
-        "export", help="extract dirs -> CSV files (one per part) for a migration (MIG-1)"
+        "export", help="extract dirs -> one Excel workbook per book for a migration (MIG-1b)"
     )
     x.add_argument(
         "paths",
         nargs="+",
         help="extract dirs, or folders searched for dirs named 'extract' (from `ocl extract`)",
     )
-    x.add_argument("--out", required=True, help="output folder for the CSV files")
+    x.add_argument("--out", required=True, help="output folder for the .xlsx files")
     x.set_defaults(func=cmd_export)
 
     w = sub.add_parser("worker", help="process queued import jobs one at a time (ingest + extract)")
