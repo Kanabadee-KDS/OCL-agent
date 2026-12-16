@@ -17,6 +17,9 @@ joins its predecessor without inserting one. And combining marks (vowels above
 and below, tone marks) are separate glyphs, so any extraction that re-sorts
 characters by position scrambles words; table cell text is therefore taken from
 the content-stream lines that fall inside each cell, never from a position sort.
+
+Some exports lose Thai marks in the font's ToUnicode table ("หนBวยกิต"); those tables are
+rebuilt in memory before any page is read (`tounicode.repair_tounicode`, MIG-3b).
 """
 
 from __future__ import annotations
@@ -31,6 +34,7 @@ import pymupdf
 from ocl_api.ingest.docx_reader import merge_split_tables
 from ocl_api.ingest.glyphs import map_pua_text, map_thai_pua, symbol_table
 from ocl_api.ingest.model import Block, Document, Image, Paragraph, Table, heading_level
+from ocl_api.ingest.tounicode import repair_tounicode
 from ocl_api.ingest.typhoon import (
     TyphoonError,
     TyphoonOcr,
@@ -171,6 +175,10 @@ class PdfReader:
     def read(self) -> Document:
         blocks: list[Block] = []
         with pymupdf.open(self.path) as doc:
+            # before any page is loaded: MuPDF reads a font's ToUnicode when it first meets it
+            repaired = repair_tounicode(doc)
+            if repaired:
+                self.notes.append(f"ToUnicode repaired for {repaired} font codes (Thai marks)")
             self._n_pages = doc.page_count
             for pno, page in enumerate(doc, start=1):
                 blocks.extend(self._page_blocks(doc, page, pno))
