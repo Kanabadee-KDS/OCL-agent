@@ -64,6 +64,20 @@ def cmd_golden(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_export(args: argparse.Namespace) -> int:
+    from ocl_api.export import export, find_extract_dirs
+
+    dirs = find_extract_dirs(args.paths)
+    if not dirs:
+        print("no extract dirs found (need checks.json and info.json)", file=sys.stderr)
+        return 2
+    counts = export(dirs, args.out)
+    print(f"{len(dirs)} book(s) -> {args.out}")
+    for name, n in counts.items():
+        print(f"  {name}: {n}")
+    return 0
+
+
 def cmd_worker(args: argparse.Namespace) -> int:
     from ocl_api.worker import run_loop
 
@@ -290,6 +304,17 @@ def main(argv: list[str] | None = None) -> int:
     g.add_argument("--reviewer", default="")
     g.add_argument("--out", help="output file (default: data/golden/<book>.md)")
     g.set_defaults(func=cmd_golden)
+
+    x = sub.add_parser(
+        "export", help="extract dirs -> CSV files (one per part) for a migration (MIG-1)"
+    )
+    x.add_argument(
+        "paths",
+        nargs="+",
+        help="extract dirs, or folders searched for dirs named 'extract' (from `ocl extract`)",
+    )
+    x.add_argument("--out", required=True, help="output folder for the CSV files")
+    x.set_defaults(func=cmd_export)
 
     w = sub.add_parser("worker", help="process queued import jobs one at a time (ingest + extract)")
     w.add_argument("--once", action="store_true", help="drain the queue then exit")
