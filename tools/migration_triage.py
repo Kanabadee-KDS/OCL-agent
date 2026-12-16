@@ -43,8 +43,9 @@ NAME_RE = re.compile(r"^(\d{14})_\s*(\d+)_\s*(.+?)\s*$")
 CHAPTER_RE = re.compile(r"หมวด\s*ที่\s*([1-8])(?!\d)")
 THAI_RE = re.compile(f"[{chr(0x0E00)}-{chr(0x0E7F)}]")
 # Private use: U+F700..U+F71F are Thai vowels/tone marks in "shifted" positions (TH Sarabun and
-# other Thai fonts); the reader does not map them yet, so "หน่วยกิต" is not found (MIG-0
-# finding). U+F000..U+F0FF are symbol-font glyphs (Wingdings), which the reader does map.
+# other Thai fonts). Before MIG-3a the reader kept them, so "หน่วยกิต" was never found; it now
+# maps them (`glyphs.map_thai_pua`). This count describes the file, not the reader's output.
+# U+F000..U+F0FF are symbol-font glyphs (Wingdings), which the reader maps too.
 SHIFTED_RE = re.compile(f"[{chr(0xF700)}-{chr(0xF71F)}]")
 PUA_RE = re.compile(f"[{chr(0xE000)}-{chr(0xF8FF)}]")
 # An ASCII or Latin character wedged between two Thai letters: the font's glyph-to-Unicode

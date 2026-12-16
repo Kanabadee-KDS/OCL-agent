@@ -174,3 +174,27 @@ def test_ocr_noise_filter() -> None:
     assert not _looks_like_text("| .")
     assert _looks_like_text("ไม่น้อยกว่า130 หน่วยกิต")
     assert _looks_like_text("B.Sc. (Food Science)")
+
+
+# ---------- MIG-3a: Thai marks in shifted private-use positions ----------
+
+
+def test_thai_pua_table_maps_every_shifted_glyph_to_a_thai_mark() -> None:
+    from ocl_api.ingest.glyphs import THAI_PUA, map_thai_pua
+
+    assert sorted(THAI_PUA) == list(range(0xF700, 0xF71B))  # U+F700..U+F71A, none missing
+    assert all(0x0E00 <= v <= 0x0E7F for v in THAI_PUA.values())
+    # the words the parser looks for, as the customer's TH Sarabun PDFs spell them
+    assert map_thai_pua("หนวยกิต") == "หน่วยกิต"  # lowered mai ek
+    assert map_thai_pua("ผลลัพธการเรียนรู") == "ผลลัพธ์การเรียนรู้"
+    assert map_thai_pua("ป") == "ปิ่"  # left-shifted sara i + lowered, left mai ek
+    assert map_thai_pua("") == ""
+    plain = "หลักสูตร ABC 123 "  # real Thai, Latin and a Wingdings glyph stay as they are
+    assert map_thai_pua(plain) == plain
+
+
+def test_span_text_maps_shifted_thai_marks_and_still_maps_wingdings() -> None:
+    from ocl_api.ingest.pdf_reader import _span_text
+
+    assert _span_text({"font": "THSarabunNew", "text": "หนวยกิต"}, {}) == "หน่วยกิต"
+    assert _span_text({"font": "Wingdings-Regular", "text": ""}, {}) == "●"

@@ -29,7 +29,7 @@ from pathlib import Path
 import pymupdf
 
 from ocl_api.ingest.docx_reader import merge_split_tables
-from ocl_api.ingest.glyphs import map_pua_text, symbol_table
+from ocl_api.ingest.glyphs import map_pua_text, map_thai_pua, symbol_table
 from ocl_api.ingest.model import Block, Document, Image, Paragraph, Table, heading_level
 from ocl_api.ingest.typhoon import (
     TyphoonError,
@@ -121,7 +121,8 @@ def _join_geometry(lines: list[_Line], right_edge: float, tolerance: float) -> s
 
 def _span_text(span: dict, unknown: dict[str, int]) -> str:
     font = span.get("font")
-    text = span.get("text", "")
+    # shifted Thai marks first: they sit at U+F700.., clear of the symbol fonts' U+F000..U+F0FF
+    text = map_thai_pua(span.get("text", ""))
     if symbol_table(font) is not None:
         return map_pua_text(font, text, unknown)
     # Some exporters keep Wingdings private-use chars in a non-symbol-named font.
@@ -391,7 +392,7 @@ class PdfReader:
             cells = []
             for cell in row:
                 txt = "" if cell is None else str(cell)
-                txt = map_pua_text("wingdings", txt, self.unknown_symbols)
+                txt = map_pua_text("wingdings", map_thai_pua(txt), self.unknown_symbols)
                 cells.append(_WS.sub(" ", txt.replace("\n", " ")).strip())
             rows.append(cells)
         return rows

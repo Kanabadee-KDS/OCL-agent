@@ -91,3 +91,46 @@ def map_pua_text(font: str | None, text: str, unknown: dict[str, int] | None = N
         else:
             out.append(ch)
     return "".join(out)
+
+
+# Thai marks in "shifted" private-use positions (MIG-3a). Thai fonts such as TH Sarabun draw a
+# tone mark lower, or a vowel further left, from a separate glyph that many PDF exporters
+# write as U+F700..U+F71A instead of the real character, so "หน่วยกิต" arrives as
+# "หนวยกิต" and no parser rule matches. 23 of the customer's 60 migration books do this.
+# The position (shifted/low/left) is only a drawing variant: each maps to the one Thai code
+# point it stands for (Microsoft/Adobe Thai PUA convention).
+THAI_PUA: dict[int, int] = {
+    0xF700: 0x0E10,  # ฐ without its lower tail
+    0xF701: 0x0E34,  # ิ  left-shifted
+    0xF702: 0x0E35,  # ี
+    0xF703: 0x0E36,  # ึ
+    0xF704: 0x0E37,  # ื
+    0xF705: 0x0E48,  # ่  left-shifted
+    0xF706: 0x0E49,  # ้
+    0xF707: 0x0E4A,  # ๊
+    0xF708: 0x0E4B,  # ๋
+    0xF709: 0x0E4C,  # ์
+    0xF70A: 0x0E48,  # ่  lowered (no upper vowel)
+    0xF70B: 0x0E49,  # ้
+    0xF70C: 0x0E4A,  # ๊
+    0xF70D: 0x0E4B,  # ๋
+    0xF70E: 0x0E4C,  # ์
+    0xF70F: 0x0E0D,  # ญ without its lower tail
+    0xF710: 0x0E31,  # ั  left-shifted
+    0xF711: 0x0E4D,  # ํ
+    0xF712: 0x0E47,  # ็
+    0xF713: 0x0E48,  # ่  lowered and left-shifted
+    0xF714: 0x0E49,  # ้
+    0xF715: 0x0E4A,  # ๊
+    0xF716: 0x0E4B,  # ๋
+    0xF717: 0x0E4C,  # ์
+    0xF718: 0x0E38,  # ุ  lowered
+    0xF719: 0x0E39,  # ู
+    0xF71A: 0x0E3A,  # ฺ
+}
+_THAI_PUA_TRANS = {k: chr(v) for k, v in THAI_PUA.items()}
+
+
+def map_thai_pua(text: str) -> str:
+    """Replace shifted Thai private-use glyphs (U+F700..U+F71A) with the real Thai marks."""
+    return text.translate(_THAI_PUA_TRANS) if text else text
