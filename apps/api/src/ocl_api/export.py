@@ -1,10 +1,13 @@
 """MIG-1 / MIG-1b: export the extracted parts of each book as one Excel workbook.
 
 Input: extract directories written by `ocl extract` (each has `<part>.json`, `checks.json` and
-`report.json`). Output: one `.xlsx` per book, named after the book's file. Sheet "สรุป" holds
-the book (file, 14-digit program code: the book's own value, else the one at the start of the
-file name), counts per part and check results; "คำอธิบาย" lists every sheet, its rows and what
-one row is; then one sheet per table, one row per thing. Parts that hold nested lists get a
+`report.json`). Output: one `.xlsx` per book, named after the book's file. Every sheet starts
+with `curriculum_ref`: the 14 digits that begin the book's file name, which มศว uses as the
+foreign key when it migrates the books (customer, 17 ธ.ค. 2569). `program_code` stays what the
+book itself says (blank when it says nothing); sheet "สรุป" says whether the two agree and
+whether the file name has the usual `<14 digits>_` form. "สรุป" also holds counts per part and
+check results; "คำอธิบาย" lists every sheet, its rows and what one row is; then one sheet per
+table, one row per thing. Parts that hold nested lists get a
 second sheet (อาจารย์ -> วุฒิอาจารย์, mapping -> Mapping PLO + Mapping KSEC).
 
 Every sheet has two header rows: Thai for people, then the key for importing. Cells:
@@ -32,7 +35,9 @@ PARTS = [
     "appr",
 ]  # fmt: skip
 JOIN = " | "
-CODE_IN_NAME = re.compile(r"^(\d{14})(?!\d)")
+# the key is the first 14 digits even when the "_" after them is missing (one file has 22)
+CODE_IN_NAME = re.compile(r"^(\d{14})")
+NAME_FORM = re.compile(r"^\d{14}_")
 _WS = re.compile(r"\s+")
 
 
@@ -51,22 +56,30 @@ class Book:
         return (self.parts.get("info") or {}).get("values") or {}
 
     @property
-    def program_code(self) -> str:
-        code = str(self.info.get("program_code") or "").strip()
-        if code:
-            return code
-        m = CODE_IN_NAME.match(self.source)
+    def curriculum_ref(self) -> str:
+        """The foreign key for มศว's migration: the 14 digits that begin the file name."""
+        m = CODE_IN_NAME.match(Path(self.source).name)
         return m.group(1) if m else ""
 
     @property
-    def program_code_from(self) -> str:
-        """Where program_code came from: the book's own text, or the file name."""
-        if str(self.info.get("program_code") or "").strip():
-            return "book"
-        return "file name" if self.program_code else ""
+    def program_code(self) -> str:
+        """The 14-digit code as the book writes it (blank when the book has none)."""
+        return str(self.info.get("program_code") or "").strip()
+
+    @property
+    def program_code_check(self) -> str:
+        if not self.program_code:
+            return "not in book"
+        return "match" if self.program_code == self.curriculum_ref else "differs"
+
+    @property
+    def file_name_form(self) -> str:
+        if NAME_FORM.match(Path(self.source).name):
+            return "ok"
+        return "no 14-digit key" if not self.curriculum_ref else "no '_' after the 14 digits"
 
     def key(self) -> dict[str, Any]:
-        return {"book": self.source, "program_code": self.program_code}
+        return {"curriculum_ref": self.curriculum_ref}
 
 
 def load_book(extract_dir: str | Path) -> Book:
@@ -132,7 +145,7 @@ def meta_cols(meta: dict[str, Any] | None) -> dict[str, Any]:
 
 
 META = ["confidence", "page", "by", "inferred"]
-KEY = ["book", "program_code"]
+KEY = ["curriculum_ref"]  # first column of every sheet
 
 
 # ---------------------------------------------------------------- one function per table
@@ -431,7 +444,10 @@ def rows_summary(b: Book) -> Iterator[dict[str, Any]]:
     filled = sum(1 for v in b.info.values() if v not in (None, "", []))
     yield {
         **b.key(),
-        "program_code_from": b.program_code_from,
+        "book": b.source,
+        "file_name_form": b.file_name_form,
+        "program_code": b.program_code,
+        "program_code_check": b.program_code_check,
         "name_th": cell(b.info.get("name_th")),
         "level": cell(b.info.get("level")),
         "faculty": cell(b.info.get("faculty")),
@@ -462,7 +478,7 @@ Rows = Callable[[Book], Iterator[dict[str, Any]]]
 class Sheet:
     name: str  # Thai, at most 31 characters (Excel's limit)
     rows: Rows
-    columns: list[str]  # keys; book / program_code are left out: one workbook = one book
+    columns: list[str]  # keys after curriculum_ref, which every sheet starts with
     row_is: str  # what one row is, for the guide sheet
     labels: dict[str, str] = field(default_factory=dict)  # Thai headers that differ here
 
@@ -470,8 +486,9 @@ class Sheet:
 # Thai header (top row) per key (second row). Sheet.labels overrides where a key means
 # something narrower on that sheet.
 LABELS: dict[str, str] = {
-    "book": "ไฟล์เล่มต้นทาง", "program_code": "รหัสหลักสูตร (14 หลัก)",
-    "program_code_from": "ที่มาของรหัสหลักสูตร", "name_th": "ชื่อ (ไทย)", "name_en": "ชื่อ (อังกฤษ)",
+    "curriculum_ref": "รหัสอ้างอิงหลักสูตร (จากชื่อไฟล์)", "book": "ไฟล์เล่มต้นทาง",
+    "file_name_form": "รูปแบบชื่อไฟล์", "program_code": "รหัสหลักสูตร 14 หลัก (ตามเล่ม)",
+    "program_code_check": "รหัสในเล่มเทียบรหัสอ้างอิง", "name_th": "ชื่อ (ไทย)", "name_en": "ชื่อ (อังกฤษ)",
     "level": "ระดับ", "faculty": "คณะ/หน่วยงาน", "total_credits": "หน่วยกิตรวม",
     "info_fields_filled": "ฟิลด์ข้อมูลหลักที่มีค่า", "teachers": "จำนวนอาจารย์",
     "plo": "PLO", "ksec_codes": "จำนวนรหัส KSEC", "structure_nodes": "จำนวนโหนดโครงสร้าง",
@@ -584,7 +601,7 @@ _FILLS = {
 
 def workbook_name(book: Book) -> str:
     """The book's own file name with .xlsx (it starts with the 14-digit code)."""
-    stem = Path(book.source).stem or book.program_code or "book"
+    stem = Path(book.source).stem or book.curriculum_ref or "book"
     return _BAD_NAME.sub("_", stem).strip() + ".xlsx"
 
 
@@ -638,8 +655,8 @@ def write_workbook(book: Book, path: str | Path) -> dict[str, int]:
     labels = {**LABELS, **SUMMARY_LABELS}
     _write_table(
         ws,
-        SUMMARY_COLUMNS,
-        [{"label": labels[k], "item": k, "value": v} for k, v in summary.items()],
+        [*KEY, *SUMMARY_COLUMNS],
+        [{**book.key(), "label": labels[k], "item": k, "value": v} for k, v in summary.items()],
         SUMMARY_LABELS,
     )
     guide = wb.create_sheet(GUIDE)
@@ -647,14 +664,15 @@ def write_workbook(book: Book, path: str | Path) -> dict[str, int]:
     guide_rows = []
     for sheet in SHEETS:
         rows = list(sheet.rows(book))
-        _write_table(wb.create_sheet(sheet.name), sheet.columns, rows, sheet.labels)
+        _write_table(wb.create_sheet(sheet.name), [*KEY, *sheet.columns], rows, sheet.labels)
         counts[sheet.name] = len(rows)
         guide_rows.append({"sheet": sheet.name, "rows": len(rows), "row_is": sheet.row_is})
     guide_rows.append(
         {
             "sheet": "(ทุก sheet)",
             "rows": None,
-            "row_is": "แถว 1 = ชื่อคอลัมน์ภาษาไทย · แถว 2 = key สำหรับนำเข้าระบบ · ค่าที่เป็นรายการคั่นด้วย "
+            "row_is": "แถว 1 = ชื่อคอลัมน์ภาษาไทย · แถว 2 = key สำหรับนำเข้าระบบ · "
+            "คอลัมน์แรก curriculum_ref = เลข 14 หลักหน้าชื่อไฟล์ ใช้เป็น foreign key · ค่าที่เป็นรายการคั่นด้วย "
             "' | ' · ความมั่นใจ/หน้าในเล่ม/สกัดโดย (parser หรือ llm)/ค่าอนุมาน มาจากตัวสกัด · "
             "สีส้ม = ความมั่นใจต่ำ · สีแดง = ผลตรวจไม่ผ่าน · สีเหลือง = เตือน",
         }

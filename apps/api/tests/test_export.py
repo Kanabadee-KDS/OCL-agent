@@ -143,22 +143,26 @@ def test_one_workbook_per_book_with_one_sheet_per_table(tmp_path: Path) -> None:
         assert written[a.name][name] == n, name
         assert len(_sheet(a, name)[2]) == n, name
 
-    # every sheet: Thai header on top, keys below; one book per file, so no book/code columns
+    # every sheet: Thai header on top, keys below; the foreign key first (customer, 17 ธ.ค.)
     for sheet in SHEETS:
-        thai, keys, _ = _sheet(a, sheet.name)
-        assert keys == sheet.columns and "book" not in keys
+        thai, keys, rows = _sheet(a, sheet.name)
+        assert keys == ["curriculum_ref", *sheet.columns] and "book" not in keys
+        assert all(r["curriculum_ref"] == "25550091103937" for r in rows), sheet.name
         assert thai == [sheet.labels.get(k) or LABELS[k] for k in keys]
         assert all(any("฀" <= ch <= "๿" for ch in t) or t.isupper() for t in thai), thai
     ws = wb["รายวิชา"]
     assert ws.freeze_panes == "A3" and ws.auto_filter.ref.startswith("A2:")
-    assert ws["A1"].font.bold and ws["A2"].value == "code_th"
+    assert ws["A1"].font.bold and ws["A2"].value == "curriculum_ref" and ws["B2"].value == "code_th"
 
     summary = {r["item"]: r["value"] for r in _sheet(a, SUMMARY)[2]}
-    assert summary["program_code"] == "25550091103937"  # not in the book: taken from the file name
-    assert (summary["program_code_from"], summary["book"]) == ("file name", A)
+    assert summary["curriculum_ref"] == "25550091103937" and summary["book"] == A
+    # the book has no code: program_code stays blank, the key still comes from the file name
+    assert (summary["program_code"], summary["program_code_check"]) == (None, "not in book")
+    assert summary["file_name_form"] == "ok"
     assert (summary["courses"], summary["checks_pass"], summary["llm_calls"]) == (3, 1, 2)
     b = {r["item"]: r["value"] for r in _sheet(tmp_path / "xlsx" / "เล่ม ข.xlsx", SUMMARY)[2]}
-    assert (b["program_code"], b["program_code_from"]) == ("25490091111963", "book")
+    assert (b["program_code"], b["curriculum_ref"]) == ("25490091111963", None)
+    assert (b["program_code_check"], b["file_name_form"]) == ("differs", "no 14-digit key")
 
     guide = {r["sheet"]: r["rows"] for r in _sheet(a, GUIDE)[2]}
     assert {k: v for k, v in guide.items() if k in expected} == expected
@@ -171,6 +175,20 @@ def test_one_workbook_per_book_with_one_sheet_per_table(tmp_path: Path) -> None:
     assert [(r["code"], r["parent"]) for r in plo] == [("PLO1", None), ("PLO1.1", "PLO1")]
     assert _sheet(a, "โครงสร้างหลักสูตร")[2][1]["path"] == "หมวดศึกษาทั่วไป > กลุ่มภาษา"
     assert _sheet(a, "ผลตรวจ")[2][1]["message"] == "ควร ตรวจ"
+
+
+def test_curriculum_ref_is_the_first_14_digits_of_the_file_name(tmp_path: Path) -> None:
+    # the customer's files: "<14 digits>_<8 digits>_<name>.pdf"; one lost its first "_"
+    cases = {
+        "25380091104316_110016901_ทันตแพทยศาสตรบัณฑิต.pdf": ("25380091104316", "ok", "match"),
+        "2567009400081650446701_กศ.บ. ไฟฟ้า.pdf": (
+            "25670094000816", "no '_' after the 14 digits", "differs"),
+    }  # fmt: skip
+    for i, (source, (ref, form, check)) in enumerate(cases.items()):
+        d = tmp_path / str(i) / "extract"
+        _write(d, source, code="25380091104316" if i == 0 else "25600091100221", courses=1)
+        b = load_book(d)
+        assert (b.curriculum_ref, b.file_name_form, b.program_code_check) == (ref, form, check)
 
 
 def test_cells_stay_text_and_lose_control_characters(tmp_path: Path) -> None:
