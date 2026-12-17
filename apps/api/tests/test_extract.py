@@ -1049,6 +1049,91 @@ def test_mapping_plo_rows_inferred_from_42_when_no_41_table() -> None:
     assert r.data["plo_codes"] == ["PLO1", "PLO2"]
 
 
+def test_mapping_42_value_only_in_phantom_column_goes_right() -> None:
+    """MIG-3f-2 (25550091102194 p.58): the values sit in a header-less column left of K2;
+    the table shows it is K2's phantom twin (equal text where both are filled), so a value
+    found only there is K2's, not C1's."""
+    from ocl_api.extract.mapping import extract_mapping
+
+    t = Table(
+        rows=[
+            ["ชุดวิชา/รายวิชา", "ผลลัพธ์การเรียนรู้ของหลักสูตร", "", "", "", "", "", "", "", ""],
+            ["", "PLO1", "", "", "", "", "PLO2", "", "", ""],
+            ["", "K1", "S1", "E1", "C1", "", "K2", "S2", "E2", "C2"],
+            ["นจท102 ความรู้", "", "", "", "", "1,2", "1,2", "1", "1", "3,4"],
+            ["นจท103 ประวัติ", "", "", "", "", "3,6", "", "1", "1", "4"],
+            ["นจท201 จรรยา", "", "", "", "1", "", "", "", "", ""],
+        ],
+        page=58,
+    )
+    r = extract_mapping(_map_doc(t))
+    rows = {x["course_code"]: x for x in r.data["ksec_rows"]}
+    assert rows["นจท103"]["by_column"]["K2"] == ["K2-3", "K2-6"]
+    assert "C1" not in rows["นจท103"]["by_column"]
+    assert rows["นจท201"]["by_column"] == {"C1": ["C1-1"]}, "the real C1 column is untouched"
+    assert {x["course_code"]: x["plos"] for x in r.data["rows"]}["นจท103"] == ["PLO2"]
+
+
+def test_mapping_42_two_cells_merged_into_one() -> None:
+    """MIG-3f-2 (25380091104316 ทพท611 p.115): '1,2,3,4 1,2,3,6' under K2 with S2 empty is
+    K2 = 1,2,3,4 and S2 = 1,2,3,6. Not split when two headers are empty (which one?), when
+    the next header has a value, or for a wrapped list."""
+    from ocl_api.extract.mapping import extract_mapping
+
+    t = Table(
+        rows=[
+            ["ชุดวิชา/รายวิชา", "ผลลัพธ์การเรียนรู้ของหลักสูตร", "", "", "", "", "", "", "", ""],
+            ["", "PLO1", "", "", "", "PLO2", "", "", ""],
+            ["", "K1", "S1", "E1", "C1", "K2", "S2", "E2", "C2"],
+            ["ทพท611 สัมมนา", "", "", "", "", "1,2,3,4 1,2,3,6", "", "1,2", ""],
+            ["ทพท612 คลินิก", "", "", "", "", "1 1,2", "", "", ""],
+            ["ทพท613 คลินิก", "", "", "", "", "1,2 3", "4", "", ""],
+            ["ทพท614 คลินิก", "", "", "", "", "1,2,3, 4", "", "1", ""],
+            ["ทพท615 คลินิก", "", "", "", "", "", "", "1 1,2", ""],
+        ],
+        page=115,
+    )
+    rows = {
+        x["course_code"]: x["by_column"] for x in extract_mapping(_map_doc(t)).data["ksec_rows"]
+    }
+    assert rows["ทพท611"] == {
+        "K2": ["K2-1", "K2-2", "K2-3", "K2-4"],
+        "S2": ["S2-1", "S2-2", "S2-3", "S2-6"],
+        "E2": ["E2-1", "E2-2"],
+    }
+    assert set(rows["ทพท612"]) == {"K2"}, "S2 and E2 both empty: ambiguous"
+    assert rows["ทพท613"]["S2"] == ["S2-4"] and "3" not in str(rows["ทพท613"]["S2"])
+    assert set(rows["ทพท614"]) == {"K2", "E2"}, "a wrapped list stays in its cell"
+    assert rows["ทพท615"] == {"E2": ["E2-1"], "C2": ["C2-1", "C2-2"]}, "last empty header"
+
+
+def test_mapping_42_merged_cell_in_phantom_column_spans_both_headers() -> None:
+    """The real ทพท611 layout: K2 | phantom | phantom | S2. The phantom next to S2 repeats S2
+    in other rows, so it is moved to S2; in ทพท611 it holds K2's and S2's values together."""
+    from ocl_api.extract.mapping import extract_mapping
+
+    t = Table(
+        rows=[
+            ["ชุดวิชา/รายวิชา", "ผลลัพธ์การเรียนรู้ของหลักสูตร"] + [""] * 9,
+            ["", "PLO1", "", "", "", "PLO2", "", "", "", "", ""],
+            ["", "K1", "S1", "E1", "C1", "K2", "", "", "S2", "E2", "C2"],
+            ["ทพท611 สัมมนา", "", "", "", "", "", "", "1,2,3,4 1,2,3,6", "", "1,2", ""],
+            ["ทพท612 คลินิก", "", "", "", "", "1,2", "", "1,2,3", "1,2,3", "", ""],
+            ["ทพท613 คลินิก", "", "", "", "", "", "", "4,6", "4,6", "2", ""],
+        ],
+        page=115,
+    )
+    rows = {
+        x["course_code"]: x["by_column"] for x in extract_mapping(_map_doc(t)).data["ksec_rows"]
+    }
+    assert rows["ทพท611"] == {
+        "K2": ["K2-1", "K2-2", "K2-3", "K2-4"],
+        "S2": ["S2-1", "S2-2", "S2-3", "S2-6"],
+        "E2": ["E2-1", "E2-2"],
+    }
+    assert rows["ทพท612"] == {"K2": ["K2-1", "K2-2"], "S2": ["S2-1", "S2-2", "S2-3"]}
+
+
 def test_approval_rows_blank_and_wrapped() -> None:
     from ocl_api.extract.approval import extract_approval, parse_date
     from ocl_api.extract.render import render_approval

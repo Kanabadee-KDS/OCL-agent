@@ -245,6 +245,98 @@ def cell_codes(value: str, letter: str, plo_number: str) -> list[str]:
     return out
 
 
+def _phantom_left_columns(
+    t: Table, header_i: int, cols: dict[int, tuple[str, str, bool]]
+) -> dict[int, tuple[str, str, bool]]:
+    """Give a header-less column to the header on its right when the table shows it is that
+    column's phantom twin (MIG-3f-2).
+
+    PDF column detection can split a cell into a phantom column on the left of the real one.
+    Where both copies survive they hold the same text, and the existing de-duplication keeps
+    the real one; where only the phantom has the text, inheriting from the left put it under
+    the previous header (25550091102194: '3,6' under K2 landed in C1). A column is moved
+    right only when, in this table, its non-empty cells equal the right neighbour more often
+    than they differ from it."""
+    out = dict(cols)
+    body = t.rows[header_i + 1 :]
+    for j, (_letter, _n, inherited) in cols.items():
+        right = cols.get(j + 1)
+        if not inherited or right is None or right[2]:
+            continue
+        same = differ = 0
+        for row in body:
+            a = (row[j] if j < len(row) else "").strip()
+            b = (row[j + 1] if j + 1 < len(row) else "").strip()
+            if a and b:
+                same += a == b
+                differ += a != b
+        if same and same >= differ:
+            out[j] = (right[0], right[1], True)
+    return out
+
+
+RE_NUM_GROUP = re.compile(r"^\d+(?:[,-]\d+)*$")
+
+
+def _split_merged_cells(
+    row: list[str],
+    cols: dict[int, tuple[str, str, bool]],
+    inherited_cols: dict[int, tuple[str, str, bool]] | None = None,
+) -> list[str]:
+    """Hand the second of two value groups in one cell to the next K/S/E/C header of the same
+    PLO when that header's cell is empty in this row (MIG-3f-2).
+
+    PDF column detection can merge two neighbouring cells: 25380091104316 ทพท611 has
+    '1,2,3,4 1,2,3,6' under K2 with S2 empty, and the page shows '1,2,3,6' under S2. Only two
+    complete groups with a comma in at least one are split; a wrapped list ('1,2,3,4,5, 6')
+    or a range pair ('2-3 2-4') stays in its cell."""
+    out = list(row)
+    real = {cols[k][:2]: k for k in sorted(cols, reverse=True) if not cols[k][2]}
+    # a phantom column moved right (`_phantom_left_columns`) that holds two groups spans both
+    # headers: the first group is the left header's (ทพท611 '1,2,3,4 1,2,3,6' → K2 + S2)
+    for j, was in (inherited_cols or {}).items():
+        now = cols.get(j)
+        parts = (out[j] if j < len(out) else "").split()
+        if now is None or now == was or len(parts) != 2:
+            continue
+        if not all(RE_NUM_GROUP.match(x) for x in parts) or not any("," in x for x in parts):
+            continue
+        left, right = real.get(was[:2]), real.get(now[:2])
+        if left is None or right is None or left >= len(out) or right >= len(out):
+            continue
+        if (out[left] or "").strip() or (out[right] or "").strip():
+            continue
+        out[left], out[j] = parts[0], parts[1]
+    for j, (letter, plo_number, _inherited) in cols.items():
+        parts = (out[j] if j < len(out) else "").split()
+        if len(parts) != 2 or not all(RE_NUM_GROUP.match(x) for x in parts):
+            continue
+        if not any("," in x for x in parts):
+            continue
+        nxt = next(
+            (k for k in sorted(cols) if k > j and not cols[k][2] and cols[k][0] != letter),
+            None,
+        )
+        if nxt is None or cols[nxt][1] != plo_number or nxt >= len(out):
+            continue
+        twins = [k for k in cols if k > nxt and cols[k][:2] == cols[nxt][:2]]
+        if any((out[k] or "").strip() for k in [nxt, *twins] if k < len(out)):
+            continue
+        # the empty header must be the only place the value can go: the header after it (same
+        # PLO) holds a value, or there is none. With two empty headers in a row the page alone
+        # says which one (25540091103418 คม104 '1 1,2': the 1,2 is under C5, not S5) · skip
+        after = next(
+            (k for k in sorted(cols) if k > nxt and not cols[k][2] and cols[k][0] != cols[nxt][0]),
+            None,
+        )
+        if after is not None and cols[after][1] == plo_number:
+            group_after = [k for k in cols if k >= after and cols[k][:2] == cols[after][:2]]
+            if not any((out[k] or "").strip() for k in group_after if k < len(out)):
+                continue
+        out[j], out[nxt] = parts[0], parts[1]
+    return out
+
+
 def parse_ksec_mapping_table(t: Table, carry: dict[str, Any] | None) -> list[dict[str, Any]]:
     """Rows of a 4.2 table. `carry` is the last course of the previous table so a row
     whose course cell is empty (page break / wrapped cell) continues it."""
@@ -255,6 +347,8 @@ def parse_ksec_mapping_table(t: Table, carry: dict[str, Any] | None) -> list[dic
     cols = _ksec_columns(t, header_i)
     if not cols:
         return []
+    inherited_cols = cols
+    cols = _phantom_left_columns(t, header_i, cols)
     rows: list[dict[str, Any]] = []
     group: str | None = None
     cur = carry
@@ -280,6 +374,7 @@ def parse_ksec_mapping_table(t: Table, carry: dict[str, Any] | None) -> list[dic
             continue
         if cur is None:
             continue
+        row = _split_merged_cells(row, cols, inherited_cols)
         for j, (letter, plo_number, inherited) in cols.items():
             if j >= len(row) or not (row[j] or "").strip():
                 continue
