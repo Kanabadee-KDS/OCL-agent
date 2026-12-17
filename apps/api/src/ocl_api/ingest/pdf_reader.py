@@ -48,6 +48,15 @@ _PAGE_NO = re.compile(r"^[\d๐-๙]{1,4}$|^[ก-ฮ]$")
 # "1. ", "2.1 ", "(ก) ", "- ", "• " at the start of a line begin a new paragraph
 _STARTS_ITEM = re.compile(r"^\s*(\d+(\.\d+)*\.?\s|\([ก-ฮa-z\d]+\)\s|[-–•●]\s|หมวดที่\s|ภาคผนวก\s)")
 SCANNED_TEXT_THRESHOLD = 30  # chars of text below which a page counts as scanned
+# An ASCII or Latin character wedged between two Thai letters: the font's glyph-to-Unicode
+# table is wrong, so a tone mark or vowel comes out as "B", "\\", "É"… ("หน่วยกิต" reads
+# "หนBวยกิต"). MIG-0 counts it per book; here it is counted per page.
+_TH = f"{chr(0x0E01)}-{chr(0x0E4E)}"
+BROKEN_FONT_RE = re.compile(f"[{_TH}][A-Za-z\\\\{{}}|~`^\\[\\]{chr(0x00C0)}-{chr(0x024F)}][{_TH}]")
+# MIG-3b-2: a page with this many hits left after the ToUnicode repair is read by OCR
+# instead. On the customer's 60 books (after repair) healthy pages score 0-2 and the
+# BrowalliaNew pages 3-49; the six sample books score 0 on every page.
+GARBLED_HITS_MIN = 3
 OCR_LANGUAGE = "tha+eng"
 # OCR drops vowel/tone marks: "หมวดที่ 1" comes back as "หมวดที1" or "หมวดท 2"
 _RE_CHAPTER_LOOSE = re.compile(r"^\s*หมวดท[ี่]*\s*(\d+)\b")
@@ -169,6 +178,8 @@ class PdfReader:
         self.notes: list[str] = []
         self._asset_by_xref: dict[int, str] = {}
         self.scanned_pages: list[int] = []
+        self.garbled_pages: list[int] = []  # MIG-3b-2: text layer unreadable, read by OCR
+        self.garbled_kept: list[int] = []  # ... but OCR off or found nothing: text layer kept
         self.ocr_pages: list[int] = []
         self._tessdata: str | None | bool = False  # False = not probed yet
 
@@ -195,11 +206,16 @@ class PdfReader:
         )
         out.scanned_pages = list(self.scanned_pages)
         out.ocr_pages = list(self.ocr_pages)
+        out.garbled_pages = list(self.garbled_pages)
         out.ocr_checks = dict(self.ocr_checks)
         if self.unknown_symbols:
             out.notes.append(f"unknown symbol glyphs: {self.unknown_symbols}")
         if self.scanned_pages:
             out.notes.append(f"scanned pages (no text layer): {self.scanned_pages}")
+        if self.garbled_pages:
+            out.notes.append(f"garbled text layer (broken font) read by OCR: {self.garbled_pages}")
+        if self.garbled_kept:
+            out.notes.append(f"garbled text layer kept, OCR off or empty: {self.garbled_kept}")
         if self.typhoon_pages:
             out.notes.append(
                 f"OCR (Typhoon {self.typhoon.model}) applied to pages: {self.typhoon_pages}"  # type: ignore[union-attr]
@@ -231,6 +247,21 @@ class PdfReader:
 
         page_images = self._images(doc, page, pno)
         scanned = text_len < SCANNED_TEXT_THRESHOLD and not tables
+        if not scanned and self._garbled(lines, pno):
+            # MIG-3b-2: the text layer is unreadable, so OCR stands in for it (tables included)
+            rel, ocr_blocks = self._ocr_page(page, pno, "หน้าที่ฟอนต์เพี้ยน") if self.ocr else (None, [])
+            if ocr_blocks:
+                self.garbled_pages.append(pno)
+                items, order = [], 0
+                if rel:
+                    alt = f"page {pno} (text layer garbled, read by OCR)"
+                    items.append((0.0, order, Image(path=rel, page=pno, alt=alt)))
+                    order += 1
+                for y0, blk in ocr_blocks:
+                    items.append((0.1 + y0, order, blk))
+                    order += 1
+            else:
+                self.garbled_kept.append(pno)
         for y0, img, rect in page_images:
             if scanned and self.render_scanned and rect.get_area() >= 0.8 * page.rect.get_area():
                 continue  # the scan itself; the rendered page PNG below stands in for it
@@ -239,19 +270,11 @@ class PdfReader:
 
         if scanned:
             self.scanned_pages.append(pno)
-            rel = None
-            if self.render_scanned:
-                rel = self._render_page(page, pno)
+            rel, ocr_blocks = self._ocr_page(page, pno, "หน้าสแกน")
+            if rel:
                 items.append((0.0, order, Image(path=rel, page=pno, alt=f"scanned page {pno}")))
                 order += 1
-            if self.ocr and self.progress is not None:
-                engine = "Typhoon OCR" if self.typhoon is not None else "OCR"
-                self.progress(f"อ่านหน้าสแกนด้วย {engine} หน้า {pno}/{self._n_pages}")
-            ocr_blocks = self._typhoon_blocks(page, pno, rel) if self.ocr else []
-            if not ocr_blocks and self.ocr:
-                ocr_blocks = self._ocr_paragraphs(page, pno)
             if ocr_blocks:
-                self.ocr_pages.append(pno)
                 for y0, blk in ocr_blocks:
                     items.append((0.1 + y0, order, blk))
                     order += 1
@@ -263,7 +286,29 @@ class PdfReader:
         items.sort(key=lambda t: (t[0], t[1]))
         return [b for _, _, b in items]
 
-    # ---------- OCR of scanned pages ----------
+    def _garbled(self, lines: list[_Line], pno: int) -> bool:
+        """MIG-3b-2: the text layer still reads "หนBวยกิต" after the ToUnicode repair."""
+        hits = len(BROKEN_FONT_RE.findall("\n".join(line.text for line in lines)))
+        return hits >= GARBLED_HITS_MIN
+
+    def _ocr_page(
+        self, page: pymupdf.Page, pno: int, what: str
+    ) -> tuple[str | None, list[tuple[float, Block]]]:
+        """Render the page for the reviewer (when rendering is on) and OCR it (when OCR is
+        on): Typhoon first, Tesseract when Typhoon is off or fails. `what` names the page
+        in the progress line."""
+        rel = self._render_page(page, pno) if self.render_scanned else None
+        if not self.ocr:
+            return rel, []
+        if self.progress is not None:
+            engine = "Typhoon OCR" if self.typhoon is not None else "OCR"
+            self.progress(f"อ่าน{what}ด้วย {engine} หน้า {pno}/{self._n_pages}")
+        blocks = self._typhoon_blocks(page, pno, rel) or self._ocr_paragraphs(page, pno)
+        if blocks:
+            self.ocr_pages.append(pno)
+        return rel, blocks
+
+    # ---------- OCR of scanned and garbled pages ----------
 
     def _typhoon_blocks(
         self, page: pymupdf.Page, pno: int, image_path: str | None

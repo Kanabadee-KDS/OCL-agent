@@ -198,3 +198,55 @@ def test_span_text_maps_shifted_thai_marks_and_still_maps_wingdings() -> None:
 
     assert _span_text({"font": "THSarabunNew", "text": "หนวยกิต"}, {}) == "หน่วยกิต"
     assert _span_text({"font": "Wingdings-Regular", "text": ""}, {}) == "●"
+
+
+def test_garbled_detector_counts_latin_letters_inside_thai_words() -> None:
+    def lines(*texts: str) -> list[_Line]:
+        return [_Line(t, pymupdf.Rect(0, 20 * i, 100, 20 * i + 10), False) for i, t in enumerate(texts)]  # fmt: skip
+
+    reader = PdfReader("x.pdf", "assets")
+    # BrowalliaNew pages after the MIG-3b-1 repair: 3 hits -> read by OCR
+    assert reader._garbled(lines("จำนวนหนBวยกิต", "ประกอบได\\หลัง", "สัมพันธUกับ"), 1)
+    assert not reader._garbled(lines("จำนวนหนBวยกิต", "ประกอบได\\หลัง"), 1)  # 2: kept
+    # healthy text: English inside Thai is spaced, digits and punctuation do not count
+    healthy = ("หลักสูตร Bachelor of Science ปี 2566", "PLO1/PLO2 วิชา-เอก", "ชั้นปี(1)ภาค")
+    assert not reader._garbled(lines(*healthy * 3), 1)
+    # one line break between two Thai words is not a hit either
+    assert not reader._garbled(lines("ก", "Bก", "ข", "Cข", "ค", "Dค"), 1)
+
+
+def test_garbled_page_is_read_by_ocr_instead_of_its_text_layer(
+    pdf_file: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ocr_calls: list[int] = []
+
+    def fake_ocr(self, page, pno):
+        ocr_calls.append(pno)
+        return [(0.0, Paragraph(text=f"OCR text of page {pno}", page=pno, ocr=True))]
+
+    monkeypatch.setattr(PdfReader, "_garbled", lambda self, lines, pno: pno == 1)
+    monkeypatch.setattr(PdfReader, "_ocr_paragraphs", fake_ocr)
+    doc = PdfReader(pdf_file, tmp_path / "assets").read()
+
+    assert ocr_calls == [1, 3]  # the garbled page and the scanned page
+    assert doc.garbled_pages == [1] and doc.scanned_pages == [3] and doc.ocr_pages == [1, 3]
+    page1 = [b for b in doc.blocks if b.page == 1]
+    assert [b.text for b in page1 if isinstance(b, Paragraph)] == ["OCR text of page 1"]
+    assert any(isinstance(b, Image) and b.path == "assets/page-001.png" for b in page1)
+    # the page-1 half of the split table came from the garbled text layer: gone
+    tables = [b for b in doc.blocks if isinstance(b, Table)]
+    assert [r[0] for r in tables[0].rows[1:]] == ["ABC102"]
+    assert "garbled text layer (broken font) read by OCR: [1]" in doc.notes
+    assert doc.stats()["garbled_pages"] == 1 and doc.to_dict()["garbled_pages"] == [1]
+
+
+def test_garbled_page_keeps_its_text_layer_when_ocr_is_off(
+    pdf_file: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(PdfReader, "_garbled", lambda self, lines, pno: pno == 1)
+    doc = PdfReader(pdf_file, tmp_path / "assets", ocr=False).read()
+    assert doc.garbled_pages == [] and doc.ocr_pages == []
+    texts = [b.text for b in doc.blocks if isinstance(b, Paragraph)]
+    assert "Line one of a paragraph line two continues here" in texts
+    assert "garbled text layer kept, OCR off or empty: [1]" in doc.notes
+    assert not (tmp_path / "assets" / "page-001.png").exists()  # nothing rendered for nothing

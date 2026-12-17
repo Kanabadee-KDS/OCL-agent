@@ -88,7 +88,8 @@ class Document:
     pages_declared: int | None = None  # docProps/app.xml <Pages>, if present
     notes: list[str] = field(default_factory=list)
     scanned_pages: list[int] = field(default_factory=list)  # no text layer
-    ocr_pages: list[int] = field(default_factory=list)  # scanned pages that were OCR'd
+    ocr_pages: list[int] = field(default_factory=list)  # pages OCR'd: scanned or garbled
+    garbled_pages: list[int] = field(default_factory=list)  # MIG-3b-2: broken font, OCR'd
     # OCR-2a1, per Typhoon page: agreement with Tesseract (0-1), flags, hard (below the bar)
     ocr_checks: dict[int, dict[str, Any]] = field(default_factory=dict)
 
@@ -154,6 +155,7 @@ class Document:
             "pages_declared": self.pages_declared,
             "scanned_pages": len(self.scanned_pages),
             "ocr_pages": len(self.ocr_pages),
+            "garbled_pages": len(self.garbled_pages),
             "ocr_flags": sum(c.get("flags", 0) for c in self.ocr_checks.values()),
             "ocr_hard_pages": sorted(p for p, c in self.ocr_checks.items() if c.get("hard")),
             "chapters": [s.number for s in secs if s.kind == "chapter"],
@@ -169,6 +171,7 @@ class Document:
             "notes": self.notes,
             "scanned_pages": self.scanned_pages,
             "ocr_pages": self.ocr_pages,
+            "garbled_pages": self.garbled_pages,
             "ocr_checks": {str(k): v for k, v in sorted(self.ocr_checks.items())},
             "stats": self.stats(),
             "sections": [

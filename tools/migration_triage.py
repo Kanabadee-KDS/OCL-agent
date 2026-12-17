@@ -32,7 +32,7 @@ from pathlib import Path
 
 import pymupdf
 
-from ocl_api.ingest.pdf_reader import SCANNED_TEXT_THRESHOLD
+from ocl_api.ingest.pdf_reader import BROKEN_FONT_RE, SCANNED_TEXT_THRESHOLD
 
 ROOT = Path(__file__).resolve().parents[1]
 SRC = ROOT / "samples" / "migration" / "ไฟล์หลักสูตร"
@@ -48,11 +48,9 @@ THAI_RE = re.compile(f"[{chr(0x0E00)}-{chr(0x0E7F)}]")
 # U+F000..U+F0FF are symbol-font glyphs (Wingdings), which the reader maps too.
 SHIFTED_RE = re.compile(f"[{chr(0xF700)}-{chr(0xF71F)}]")
 PUA_RE = re.compile(f"[{chr(0xE000)}-{chr(0xF8FF)}]")
-# An ASCII or Latin character wedged between two Thai letters: the font's glyph-to-Unicode
-# table is wrong, so a tone mark or vowel comes out as "B", "\\", "É"… ("หน่วยกิต" reads
-# "หนBวยกิต"). On the customer's 60 books such books score 1,585-10,222 and the rest 0-3.
-_TH = f"{chr(0x0E01)}-{chr(0x0E4E)}"
-MIXED_RE = re.compile(f"[{_TH}][A-Za-z\\\\{{}}|~`^\\[\\]{chr(0x00C0)}-{chr(0x024F)}][{_TH}]")
+# Broken font map ("หนBวยกิต"): the same detector the PDF reader uses per page (MIG-3b-2).
+# On the customer's 60 books such books score 1,585-10,222 and the rest 0-3.
+MIXED_RE = BROKEN_FONT_RE
 BROKEN_FONT_MIN = 50
 THAI_DIGITS = str.maketrans("๐๑๒๓๔๕๖๗๘๙", "0123456789")
 
