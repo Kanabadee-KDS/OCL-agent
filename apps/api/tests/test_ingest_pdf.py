@@ -276,3 +276,43 @@ def test_garbled_page_keeps_its_text_layer_when_ocr_is_off(
     assert "Line one of a paragraph line two continues here" in texts
     assert "garbled text layer kept, OCR off or empty: [1]" in doc.notes
     assert not (tmp_path / "assets" / "page-001.png").exists()  # nothing rendered for nothing
+
+
+def test_pdf_table_geo_rows_and_words_follow_the_merged_rows(
+    pdf_file: Path, tmp_path: Path
+) -> None:
+    """MIG-3f-3b-1: one row band per row (the repeated header of page 2 dropped with its row)
+    and every non-Thai word with its x, so a later reader can place a value by position."""
+    table = next(
+        b for b in PdfReader(pdf_file, tmp_path / "assets").read().blocks if isinstance(b, Table)
+    )
+    geo = table.geo
+    assert geo is not None and len(geo["rows"]) == len(table.rows) == 4
+    assert [r[0] for r in geo["rows"]] == [1, 1, 1, 2]
+    p, y0, y1 = geo["rows"][1]
+    assert (p, y0, y1) == (1, 182, 204), "ABC101 row band from its cell boxes"
+    words = {(w[0], w[4]): w for w in geo["words"]}
+    plo2 = words[(1, "PLO2")]
+    assert 312 <= (plo2[1] + plo2[2]) / 2 <= 432, "PLO2 sits in the third column (x 312–432)"
+    assert (2, "PLO1") in words, "page-2 words are kept"
+    assert (2, "ABC102") not in words, "names are read from rows, not kept as words"
+    xs = [w for w in geo["words"] if w[4] == "x"]
+    assert len(xs) == 3 and all(len(w) == 5 for w in xs)
+
+
+def test_pdf_table_geo_skips_thai_words_and_maps_wingdings(tmp_path: Path) -> None:
+    from ocl_api.ingest.pdf_reader import table_geo
+
+    bbox = pymupdf.Rect(0, 0, 300, 100)
+    rows = [[(0, 0, 100, 50), (100, 0, 300, 50)], [None, None]]
+    words = [
+        (5, 10, 40, 20, "ศษ111", 0, 0, 0),
+        (45, 10, 60, 20, "Ethics", 0, 0, 0),
+        (110, 10, 130, 20, "1,2", 0, 0, 0),
+        (150, 10, 160, 20, "", 0, 0, 0),
+        (400, 10, 420, 20, "K1", 0, 0, 0),  # outside the table
+    ]
+    geo = table_geo(7, bbox, rows, words)
+    assert geo["rows"] == [[7, 0, 50], [7, 0, 50]], "an all-merged row keeps the band above"
+    assert [w[4] for w in geo["words"]] == ["1,2", "●"]
+    assert geo["words"][0] == [7, 110, 130, 15, "1,2"]

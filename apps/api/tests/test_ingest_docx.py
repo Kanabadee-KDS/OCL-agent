@@ -244,3 +244,41 @@ def test_letters_typed_in_a_symbol_font_are_mapped() -> None:
     assert map_pua_text("Wingdings 2", "R", {}) == "\u2612"
     assert map_pua_text("Wingdings 2", " ", {}) == " "  # unknown codes stay as typed
     assert map_pua_text("TH SarabunPSK", "R", {}) == "R"
+
+
+def test_merge_keeps_geo_in_step_with_rows() -> None:
+    g = lambda p, n: {"rows": [[p, i, i + 1] for i in range(n)], "words": [[p, 1, 2, 0.5, "1"]]}  # noqa: E731
+    a = Table(rows=[["h"], ["1"]], geo=g(1, 2))
+    b = Table(rows=[["h"], ["2"], ["3"]], geo=g(2, 3))
+    (t,) = merge_split_tables([a, b])
+    assert t.rows == [["h"], ["1"], ["2"], ["3"]]
+    assert t.geo["rows"] == [[1, 0, 1], [1, 1, 2], [2, 1, 2], [2, 2, 3]]
+    assert [w[0] for w in t.geo["words"]] == [1, 2]
+    (u,) = merge_split_tables([Table(rows=[["h"], ["1"]], geo=g(1, 2)), Table(rows=[["h"], ["2"]])])
+    assert u.geo is None, "a part without geometry would leave rows and geo out of step"
+
+
+def test_document_json_round_trips_geo_and_leaves_it_out_when_absent(tmp_path: Path) -> None:
+    import json
+
+    from ocl_api.extract.base import load_document
+    from ocl_api.ingest.model import Document
+
+    geo = {"rows": [[3, 10.0, 20.0]], "words": [[3, 50.0, 60.0, 15.0, "K1"]]}
+    doc = Document(
+        source_name="m.pdf",
+        source_type="pdf",
+        blocks=[
+            Paragraph(text="หมวดที่ 4 โครงสร้าง", level=1),
+            Table(rows=[["K1"]], geo=geo),
+            Table(rows=[["a"]]),
+        ],
+    )
+    (tmp_path / "document.json").write_text(
+        json.dumps(doc.to_dict(), ensure_ascii=False), encoding="utf-8"
+    )
+    raw = json.loads((tmp_path / "document.json").read_text(encoding="utf-8"))
+    tables = [b for s in raw["sections"] for b in s["blocks"] if b["kind"] == "table"]
+    assert tables[0]["geo"] == geo and "geo" not in tables[1]
+    loaded = [b for b in load_document(tmp_path).blocks if isinstance(b, Table)]
+    assert loaded[0].geo == geo and loaded[1].geo is None

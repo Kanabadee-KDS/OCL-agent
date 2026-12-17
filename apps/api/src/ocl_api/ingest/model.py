@@ -45,6 +45,11 @@ class Table:
     merged_from: int = 1  # how many source tables were merged into this one
     ocr: bool = False  # read from a scanned page (lower trust)
     ocr_flags: list[str] = field(default_factory=list)  # as Paragraph.ocr_flags, any cell
+    # MIG-3f-3b-1: PDF geometry, None for docx / OCR. {"rows": [[page, y0, y1], ...] one per
+    # row, "words": [[page, x0, x1, y, text], ...]} in PDF points; words are the non-Thai ones
+    # inside the table (numbers, K1, PLO1, ●) so a cell the reader merged or a header lost in
+    # one cell can still be placed by x. Rows and names stay with `rows` (text is right there).
+    geo: dict[str, Any] | None = None
     kind: BlockKind = "table"
 
     @property
@@ -180,11 +185,19 @@ class Document:
                     "title": s.title,
                     "kind": s.kind,
                     "page": s.page,
-                    "blocks": [asdict(b) for b in s.blocks],
+                    "blocks": [block_dict(b) for b in s.blocks],
                 }
                 for s in self.sections()
             ],
         }
+
+
+def block_dict(b: Block) -> dict[str, Any]:
+    """asdict, leaving out an absent `geo` so docx / OCR output stays as it was."""
+    d = asdict(b)
+    if d.get("geo", 0) is None:
+        del d["geo"]
+    return d
 
 
 def heading_level(text: str, bold: bool, align: str | None) -> int:

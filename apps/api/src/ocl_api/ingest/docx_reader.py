@@ -322,6 +322,11 @@ def merge_split_tables(blocks: list[Block]) -> list[Block]:
             ):
                 prev.rows.extend(b.rows[1:])
                 prev.merged_from += 1
+                if prev.geo is not None and b.geo is not None:
+                    prev.geo["rows"].extend(b.geo["rows"][1:])  # the repeated header row goes
+                    prev.geo["words"].extend(b.geo["words"])
+                else:
+                    prev.geo = None  # one part without geometry: rows and geo would not line up
                 continue
         out.append(b)
     return out

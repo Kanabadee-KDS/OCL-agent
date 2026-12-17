@@ -406,6 +406,7 @@ class PdfReader:
         self, page: pymupdf.Page, pno: int, lines: list[_Line]
     ) -> list[tuple[pymupdf.Rect, Table]]:
         out: list[tuple[pymupdf.Rect, Table]] = []
+        words: list[tuple] | None = None
         try:
             found = page.find_tables()
         except Exception as e:  # pragma: no cover - defensive, PyMuPDF internals
@@ -430,7 +431,12 @@ class PdfReader:
             width = max(len(r) for r in rows)
             for r in rows:
                 r.extend([""] * (width - len(r)))
-            out.append((pymupdf.Rect(tab.bbox), Table(rows=rows, page=pno)))
+            geo = None
+            if row_cells:
+                if words is None:
+                    words = page.get_text("words")
+                geo = table_geo(pno, pymupdf.Rect(tab.bbox), row_cells, words)
+            out.append((pymupdf.Rect(tab.bbox), Table(rows=rows, page=pno, geo=geo)))
         return out
 
     def _cell_text(self, cell: pymupdf.Rect, lines: list[_Line]) -> str:
@@ -557,6 +563,49 @@ class PdfReader:
         name = f"page-{pno:03d}.png"
         page.get_pixmap(dpi=150).save(str(self.assets_dir / name))
         return f"assets/{name}"
+
+
+# what a value can be placed by: numbers / lists / ranges, K S E C L headers, PLO headers,
+# marks (no letter or digit, or a typed x) and unmapped symbol placeholders
+RE_GEO_WORD = re.compile(
+    r"^(?:[\d.,\-–()]+"
+    r"|[KSECL]\d*(?:[.\-]\d+)*\*?"
+    r"|(?:Sub)?PLOs?\d*(?:\.\d+)*\*?"
+    r"|⟨sym [^⟩]+⟩|[^\w]{1,3}|x)$",
+    re.I,
+)
+
+
+def table_geo(pno: int, bbox: pymupdf.Rect, row_cells: list[list], words: list[tuple]) -> dict:
+    """MIG-3f-3b-1: where each row and each placing word of a table sits (whole points).
+
+    Row bands come from the cell boxes `find_tables` gives (an all-merged row keeps the band of
+    the row above so `rows` and `geo["rows"]` stay the same length). Words are PyMuPDF words
+    whose centre is inside the table, with the same private-use mapping the text gets
+    (Wingdings ● …), kept only when a value can be placed by them (`RE_GEO_WORD`); names and
+    other text are read from `rows`."""
+    geo_rows: list[list[int]] = []
+    for rc in row_cells:
+        boxes = [pymupdf.Rect(c) for c in rc if c is not None]
+        if boxes:
+            band = [pno, round(min(b.y0 for b in boxes)), round(max(b.y1 for b in boxes))]
+        else:
+            band = list(geo_rows[-1]) if geo_rows else [pno, round(bbox.y0), round(bbox.y0)]
+        geo_rows.append(band)
+    scratch: dict[str, int] = {}
+    geo_words: list[list] = []
+    for w in words:
+        x0, y0, x1, y1, raw = w[:5]
+        if not bbox.contains(pymupdf.Point((x0 + x1) / 2, (y0 + y1) / 2)):
+            continue
+        txt = map_thai_pua(raw)
+        if any(0xF000 <= ord(c) <= 0xF0FF for c in txt):
+            txt = map_pua_text("wingdings", txt, scratch)
+        txt = txt.strip()
+        if not txt or not RE_GEO_WORD.match(txt):
+            continue
+        geo_words.append([pno, round(x0), round(x1), round((y0 + y1) / 2), txt])
+    return {"rows": geo_rows, "words": geo_words}
 
 
 def _looks_like_text(text: str) -> bool:
