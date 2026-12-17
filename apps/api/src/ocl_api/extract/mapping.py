@@ -224,6 +224,7 @@ def extract_mapping(doc: Document, gateway=None) -> PartResult:  # noqa: ARG001 
     if not marked:
         res.notes.append("no course × PLO table with marks found in chapter 4")
         res.data.update(extract_ksec_mapping(doc))
+        res.notes += res.data.pop("dash_notes", [])
         res.data["ksec_count"] = len(res.data["ksec_rows"])
         _plo_rows_from_ksec(res)
         return res
@@ -259,6 +260,7 @@ def extract_mapping(doc: Document, gateway=None) -> PartResult:  # noqa: ARG001 
     res.data["count"] = len(merged)
     res.data["unmapped_courses"] = [r["course_code"] for r in merged.values() if not r["plos"]]
     res.data.update(extract_ksec_mapping(doc))
+    res.notes += res.data.pop("dash_notes", [])
     res.data["ksec_count"] = len(res.data["ksec_rows"])
     return res
 
@@ -331,6 +333,55 @@ def cell_codes(value: str, letter: str, plo_number: str) -> list[str]:
         if code not in out:
             out.append(code)
     return out
+
+
+def _note_dashes(row: dict[str, Any], key: str, value: str) -> None:
+    """Remember every 'a-b' of a cell (cell_codes read it as the code a-b) so that
+    resolve_dash_codes can turn it into the range a..b if the book writes ranges."""
+    for tok in RE_CELL_TOKEN.findall(value or ""):
+        if "." in tok or "-" not in tok:
+            continue
+        nums = [n for n in re.split(r"\s?-\s?", tok) if n]
+        entry = [key, int(nums[0]), int(nums[-1])]
+        if len(nums) == 2 and entry not in row.setdefault("dash", []):
+            row["dash"].append(entry)
+
+
+def resolve_dash_codes(data: dict[str, Any]) -> list[str]:
+    """MIG-3f-3d: 'a-b' in a 4.2 cell is either a full KSEC code or the range a..b of the
+    column's PLO, and each book keeps to one. A book of full codes always has codes that
+    cannot be ranges ('1-1', '5-2', '2-1': 66-170 of them in 25510091108016 · 25520091104035 ·
+    25580091101376 · 25690094023601); in the 14 other books with 'a-b' there is not one, and
+    their pages show ranges (25620092100293 'K3: 8-13' · 25540091103407 'K2: 1,3-7').
+    So with no such code every 'a-b' with a < b is read as a..b ('1-3' under S1 -> S1-1, S1-2,
+    S1-3); otherwise the book's codes stay as they are (also the sample book 4.1.4 วท.บ.
+    วิทยาศาสตร์การอาหาร: 265 such codes)."""
+    rows = data.get("ksec_rows") or []
+    dashes = [d for r in rows for d in r.get("dash") or []]
+    backward = sum(1 for _, a, b in dashes if b <= a)
+    as_range = backward == 0
+    n_range = 0
+    for r in rows:
+        changed = False
+        for key, a, b in r.pop("dash", None) or []:
+            lst = r["by_column"].get(key)
+            code = f"{key[0]}{a}-{b}"
+            if not as_range or not 0 < a < b <= a + 30 or lst is None or code not in lst:
+                continue
+            i = lst.index(code)
+            rest = lst[:i] + lst[i + 1 :]
+            span = [f"{key}-{x}" for x in range(a, b + 1)]
+            lst[i : i + 1] = [c for c in span if c not in rest]  # '1-3' -> 1-1, 1-2, 1-3
+            n_range += 1
+            changed = True
+        if changed:
+            cols = data.get("ksec_columns") or list(r["by_column"])
+            r["ksec_codes"] = [c for k in cols for c in r["by_column"].get(k, [])]
+    if not dashes:
+        return []
+    if as_range:
+        return [f"4.2: เล่มนี้เขียน 'a-b' เป็นช่วง → อ่านเป็นช่วง {n_range} ค่า"]
+    return [f"4.2: เล่มนี้เขียน 'a-b' เป็นรหัสเต็ม (มีรหัสอย่าง '1-1' '2-1' {backward} ค่า)"]
 
 
 def _phantom_left_columns(
@@ -538,6 +589,7 @@ def _parse_ksec_geo(
         for (letter, n), parts in cells.items():
             lst = cur["by_column"].setdefault(f"{letter}{n}", [])
             lst.extend(c for c in cell_codes(" ".join(parts), letter, n) if c not in lst)
+            _note_dashes(cur, f"{letter}{n}", " ".join(parts))
     return rows
 
 
@@ -598,6 +650,7 @@ def parse_ksec_mapping_table(t: Table, carry: dict[str, Any] | None) -> list[dic
             codes = cell_codes(row[j], letter, plo_number)
             lst = cur["by_column"].setdefault(key, [])
             lst.extend(c for c in codes if c not in lst)
+            _note_dashes(cur, key, row[j])
     return rows
 
 
@@ -637,12 +690,16 @@ def extract_ksec_mapping(doc: Document) -> dict[str, Any]:
             for k, v in r["by_column"].items():
                 lst = merged[r["course_code"]]["by_column"].setdefault(k, [])
                 lst.extend(c for c in v if c not in lst)
+            dash = merged[r["course_code"]].setdefault("dash", [])
+            dash.extend(d for d in r.get("dash") or [] if d not in dash)
         else:
             merged[r["course_code"]] = r
     for r in merged.values():
         r["ksec_codes"] = [c for k in columns for c in r["by_column"].get(k, [])]
         r["plos"] = sorted({"PLO" + k[1:] for k, v in r["by_column"].items() if v}, key=_plo_key)
-    return {"ksec_columns": columns, "ksec_rows": list(merged.values())}
+    out = {"ksec_columns": columns, "ksec_rows": list(merged.values())}
+    out["dash_notes"] = resolve_dash_codes(out)
+    return out
 
 
 def _plo_key(code: str) -> tuple[int, ...]:

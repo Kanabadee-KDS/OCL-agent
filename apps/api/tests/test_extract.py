@@ -844,7 +844,7 @@ def test_mapping_42_codes_and_checks() -> None:
                 ["ชุดวิชา/รายวิชา", "K1", "S1", "E1", "C1", "K2", "S2", "E2", "C2"],
                 ["1. หมวดวิชาศึกษาทั่วไป", "", "", "", "", "", "", "", ""],
                 ["ศท111 ศิลปะการใช้ชีวิต", "1,2", "1,2", "", "1", "", "", "", ""],
-                ["ศท112 พลังการสื่อสาร", "3", "", "1", "", "", "1-7", "", "9"],
+                ["ศท112 พลังการสื่อสาร", "3", "", "1", "", "", "1-7", "2-1", "9"],
                 ["", "", "", "", "", "2", "", "", ""],
             ],
             page=51,
@@ -856,7 +856,8 @@ def test_mapping_42_codes_and_checks() -> None:
     rows = {x["course_code"]: x for x in r.data["ksec_rows"]}
     assert rows["ศท111"]["ksec_codes"] == ["K1-1", "K1-2", "S1-1", "S1-2", "C1-1"]
     assert rows["ศท111"]["group"] == "1. หมวดวิชาศึกษาทั่วไป" and rows["ศท111"]["plos"] == ["PLO1"]
-    assert rows["ศท112"]["ksec_codes"] == ["K1-3", "E1-1", "K2-2", "S1-7", "C2-9"], (
+    # a book of full codes ('2-1' cannot be a range): '1-7' under S2 is S1-7 (MIG-3f-3d)
+    assert rows["ศท112"]["ksec_codes"] == ["K1-3", "E1-1", "K2-2", "S1-7", "E2-1", "C2-9"], (
         "empty course row continues"
     )
     assert rows["ศท112"]["plos"] == ["PLO1", "PLO2"]
@@ -1669,3 +1670,71 @@ def test_mapping_42_geo_row_running_on_under_a_repeated_header() -> None:
     )
     rows = {r["course_code"]: r["by_column"] for r in extract_mapping(_map_doc(p86, p87)).data["ksec_rows"]}  # fmt: skip
     assert rows == {"ชว222": {"K1": ["K1-1"], "K2": ["K2-1", "K2-2"]}, "ชว297": {"S1": ["S1-1"]}}
+
+
+def _dash_rows(*cells: tuple[str, str]) -> dict:
+    """ksec mapping data with one course whose cells under key hold value ('K3', '8-10')."""
+    from ocl_api.extract.mapping import _note_dashes, cell_codes
+
+    row = {"course_code": "ภภน570", "by_column": {}}
+    for key, value in cells:
+        row["by_column"][key] = cell_codes(value, key[0], key[1:])
+        _note_dashes(row, key, value)
+    return {"ksec_columns": [k for k, _ in cells], "ksec_rows": [row]}
+
+
+def test_mapping_42_dash_is_a_range_in_books_that_write_ranges() -> None:
+    """MIG-3f-3d: '8-13' under K3 is K3-8..K3-13 (25620092100293 ภภน570), not the code K8-13;
+    '1,3-7' under K2 is K2-1, K2-3..K2-7 (25540091103407 คม485)."""
+    from ocl_api.extract.mapping import resolve_dash_codes
+
+    data = _dash_rows(("K3", "8-10"), ("K2", "1,3-5"), ("S1", "1-3,5"), ("C4", "1"))
+    notes = resolve_dash_codes(data)
+    (row,) = data["ksec_rows"]
+    assert row["by_column"] == {
+        "K3": ["K3-8", "K3-9", "K3-10"],
+        "K2": ["K2-1", "K2-3", "K2-4", "K2-5"],
+        "S1": ["S1-1", "S1-2", "S1-3", "S1-5"],
+        "C4": ["C4-1"],
+    }
+    assert row["ksec_codes"][:3] == ["K3-8", "K3-9", "K3-10"] and "dash" not in row
+    assert notes == ["4.2: เล่มนี้เขียน 'a-b' เป็นช่วง → อ่านเป็นช่วง 3 ค่า"]
+
+
+def test_mapping_42_dash_stays_a_code_in_books_that_write_codes() -> None:
+    """MIG-3f-3d: a book that writes full codes has codes no range can be ('1-1', '5-2':
+    25580091101376 · 25520091104035 'K5: 5-1,5-2'); one is enough, and '1-3' under E2 stays
+    the code E1-3."""
+    from ocl_api.extract.mapping import resolve_dash_codes
+
+    data = _dash_rows(("S1", "1-1, 1-4"), ("K5", "5-1,5-2"), ("E2", "1-3"))
+    one = _dash_rows(("S2", "2-1"), ("E2", "1-3"))
+    resolve_dash_codes(one)
+    assert one["ksec_rows"][0]["by_column"] == {"S2": ["S2-1"], "E2": ["E1-3"]}
+    notes = resolve_dash_codes(data)
+    assert data["ksec_rows"][0]["by_column"] == {
+        "S1": ["S1-1", "S1-4"],
+        "K5": ["K5-1", "K5-2"],
+        "E2": ["E1-3"],
+    }
+    assert "รหัสเต็ม" in notes[0] and "dash" not in data["ksec_rows"][0]
+    assert resolve_dash_codes(_dash_rows(("C4", "1,2"))) == [], "no 'a-b': no note"
+
+
+def test_extract_mapping_reads_dash_ranges_and_notes_it() -> None:
+    """MIG-3f-3d through extract_mapping: the note reaches the part's notes."""
+    from ocl_api.extract.mapping import extract_mapping
+
+    t = Table(
+        rows=[
+            ["ชุดวิชา/รายวิชา", "ผลลัพธ์การเรียนรู้ของหลักสูตร", "", "", "", "", "", "", ""],
+            ["", "PLO1", "", "", "", "PLO2", "", "", ""],
+            ["", "K1", "S1", "E1", "C1", "K2", "S2", "E2", "C2"],
+            ["ภภน570 การจัดการผลิตภัณฑ์", "", "2-4", "", "", "2", "", "", ""],
+        ],
+        page=5,
+    )
+    r = extract_mapping(_map_doc(t))
+    (row,) = r.data["ksec_rows"]
+    assert row["by_column"] == {"S1": ["S1-2", "S1-3", "S1-4"], "K2": ["K2-2"]}
+    assert "dash_notes" not in r.data and any("อ่านเป็นช่วง 1 ค่า" in n for n in r.notes)
