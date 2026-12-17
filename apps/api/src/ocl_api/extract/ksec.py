@@ -44,9 +44,12 @@ def normalize_code(letter: str, numbers: str) -> str:
     return letter.upper() + "-".join(re.split(r"\s?[-.]\s?", numbers.strip()))
 
 
+HEADER_ROWS = 10  # PDF tables put up to 7 empty/title rows above the ด้าน row (MIG-3e-1)
+
+
 def _category_columns(t: Table) -> tuple[int, dict[int, str]] | None:
     """(header_row_index, {col: 'K'|'S'|'E'|'C'}) from the row naming the 4 ด้าน."""
-    for i, row in enumerate(t.rows[:4]):
+    for i, row in enumerate(t.rows[:HEADER_ROWS]):
         cols = {}
         for j, c in enumerate(row):
             m = RE_CAT_HEADER.search(c or "")
@@ -103,7 +106,17 @@ def _plan_before(blocks: list[Block], index: int) -> str | None:
     return None
 
 
+def _nearest(cols: dict[int, str], j: int) -> str:
+    """ด้าน of the header column nearest to column j (ties go right: PDF ghost columns sit
+    left of their header)."""
+    return cols[min(cols, key=lambda c: (abs(c - j), -c))]
+
+
 def parse_ksec_table(t: Table, plan: str | None) -> list[dict[str, Any]]:
+    """PLO rows of one ด้าน table. Every cell right of the PLO label is read, not only the
+    header columns: PDF tables put the values in a ghost column next to the header
+    (25540091103396 'K1-1' in column 3 under 'ด้านความรู้ (K)' in column 4 · MIG-3e-1). Each
+    item takes its ด้าน from its own code; the nearest header only marks a mismatch."""
     found = _category_columns(t)
     if not found:
         return []
@@ -115,7 +128,7 @@ def parse_ksec_table(t: Table, plan: str | None) -> list[dict[str, Any]]:
         if _category_columns(Table(rows=[row], page=t.page)):
             continue  # repeated header after a page break
         m = RE_PLO_CELL.match(first)
-        has_items = any((row[j] or "").strip() for j in cols if j < len(row))
+        has_items = any((c or "").strip() for c in row[1:])
         if m:
             code = re.sub(r"\s+", "", m.group(1).upper())
             plos.append(
@@ -133,9 +146,9 @@ def parse_ksec_table(t: Table, plan: str | None) -> list[dict[str, Any]]:
             continue
         elif not plos:
             continue
-        for j, cat in cols.items():
-            if j < len(row) and (row[j] or "").strip():
-                plos[-1]["items"].extend(parse_cell(row[j], cat, t.page))
+        for j in range(1, len(row)):
+            if (row[j] or "").strip():
+                plos[-1]["items"].extend(parse_cell(row[j], _nearest(cols, j), t.page))
     return plos
 
 

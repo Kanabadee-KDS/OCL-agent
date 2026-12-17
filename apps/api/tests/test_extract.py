@@ -816,6 +816,52 @@ def test_ksec_table_codes_and_subtypes() -> None:
     assert r.data["count"] == 11 and "K6-1-1" in r.data["codes"]
 
 
+def test_ksec_table_deep_header_and_values_left_of_it() -> None:
+    """MIG-3e-1: PDF tables (25540091103396) put 4 title/empty rows above the ด้าน row and
+    the values one ghost column left of each header; both were read as no KSEC at all."""
+    from ocl_api.extract.ksec import extract_ksec
+
+    head = ["", "", "", "", "ด้านความรู้ (K)", "", "", "ด้านทักษะ (S)", "", "", "ด้านจริยธรรม (E)"]
+    blank = [""] * len(head)
+    rows = [
+        ["", "", "", "", "มาตรฐานผลลัพธ์การเรียนรู้ 5 ด้าน", "", "", "", "", "", ""],
+        ["", "ผลลัพธ์การเรียนรู้ของ", *blank[2:]],
+        blank,
+        ["", "หลักสูตร", *blank[2:]],
+        head,
+        blank,
+        [
+            "PLO1: ใช้ภาษา",
+            "",
+            "",
+            "K1-1: จดจำ",
+            "",
+            "",
+            "S1-1: ทักษะดิจิทัล S1-2: สื่อสาร",
+            "",
+            "",
+            "E1-1: รับผิดชอบ",
+            "",
+        ],
+        ["", "", "", "", "", "", "", "", "", "", ""],
+        head,
+        ["PLO2: จัดการเรียนรู้", "", "", "K2-1 วิเคราะห์", "", "", "E2-1 ผิดคอลัมน์", "", "", "", ""],
+    ]
+    doc = Document(
+        source_name="k.pdf",
+        source_type="pdf",
+        blocks=[H("หมวดที่ 3 ผลลัพธ์การเรียนรู้", 1, 24), Table(rows=rows, page=24)],
+    )
+    r = extract_ksec(doc)
+    plos = {p["code"]: {it["code"]: it for it in p["items"]} for p in r.data["plos"]}
+    assert list(plos) == ["PLO1", "PLO2"]
+    assert list(plos["PLO1"]) == ["K1-1", "S1-1", "S1-2", "E1-1"]
+    assert plos["PLO1"]["S1-2"]["text"] == "สื่อสาร"
+    assert all(it["meta"]["confidence"] == "high" for it in plos["PLO1"].values())
+    e21 = plos["PLO2"]["E2-1"]
+    assert e21["category"] == "E" and e21["meta"]["confidence"] == "medium", "under the S header"
+
+
 def test_mapping_42_codes_and_checks() -> None:
     from ocl_api.extract.mapping import cell_codes, extract_mapping
 
