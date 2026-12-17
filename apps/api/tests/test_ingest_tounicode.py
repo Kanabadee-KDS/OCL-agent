@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib.util
+import json
 import struct
 from pathlib import Path
 
@@ -11,6 +12,7 @@ import pytest
 
 from ocl_api.ingest import ttf
 from ocl_api.ingest.tounicode import (
+    OUTLINES_FILE,
     append_entries,
     outline_table,
     parse_cmap,
@@ -116,6 +118,9 @@ def test_bundled_outline_table_holds_standard_thai(tmp_path: Path) -> None:
     assert len(thai) > 300
     assert 0x0E48 in thai and 0x0E49 in thai  # mai ek, mai tho (and their shifted forms)
     assert not [cp for cp in table.values() if 0xF700 <= cp <= 0xF71F]
+    # MIG-3b-3: Microsoft's Thai fonts too (their lowered marks come from GSUB)
+    fonts = json.loads(OUTLINES_FILE.read_text(encoding="utf-8"))["fonts"]
+    assert {"Browallia New Regular", "Browallia New Bold", "AngsanaUPC Regular"} <= set(fonts)
 
 
 def test_build_tool_keys_outlines_by_hash(font_buf: bytes, tmp_path: Path) -> None:
@@ -131,3 +136,60 @@ def test_build_tool_keys_outlines_by_hash(font_buf: bytes, tmp_path: Path) -> No
     assert data["outlines"][a] == ord("A")
     assert data["fonts"] == ["Droid Sans Fallback Regular"]
     assert str(tmp_path) not in str(data)  # font names only, never paths
+
+
+def _gsub_font(lookups: list[bytes]) -> bytes:
+    """A font holding only a GSUB table whose LookupList is `lookups` (each a Lookup table
+    with its subtables appended, offsets relative to the Lookup)."""
+    lookup_list = struct.pack(">H", len(lookups))
+    at = 2 + 2 * len(lookups)
+    for lk in lookups:
+        lookup_list += struct.pack(">H", at)
+        at += len(lk)
+    gsub = struct.pack(">HHHHH", 1, 0, 0, 0, 10) + lookup_list + b"".join(lookups)
+    header = b"\x00\x01\x00\x00" + struct.pack(">HHHH", 1, 16, 0, 0)
+    return header + struct.pack(">4sIII", b"GSUB", 0, 28, len(gsub)) + gsub
+
+
+def _lookup(kind: int, sub: bytes) -> bytes:
+    return struct.pack(">HHHH", kind, 0, 1, 8) + sub
+
+
+def test_single_substitutions_read_both_formats_and_extensions() -> None:
+    cov12 = struct.pack(">HHH", 1, 2, 10) + struct.pack(">H", 12)  # coverage format 1: 10, 12
+    # format 1: +190 (Browallia: mai ek 10 -> lowered mai ek 200)
+    fmt1 = struct.pack(">HHh", 1, 6, 190) + cov12
+    # format 2: explicit outputs; coverage format 2: range 30..31
+    cov_range = struct.pack(">HHHHH", 2, 1, 30, 31, 0)
+    fmt2 = struct.pack(">HHH", 2, 10, 2) + struct.pack(">HH", 344, 345) + cov_range
+    # type 7 extension wrapping a format 1 subtable (-1: 50 -> 49)
+    inner = struct.pack(">HHh", 1, 6, -1) + struct.pack(">HHH", 1, 1, 50)
+    ext = struct.pack(">HHI", 1, 1, 8) + inner
+    ligature = struct.pack(">HH", 1, 6) + struct.pack(">HHH", 1, 1, 77)  # type 4: skipped
+    buf = _gsub_font([_lookup(1, fmt1), _lookup(1, fmt2), _lookup(7, ext), _lookup(4, ligature)])
+
+    assert ttf.single_substitutions(buf) == {
+        200: {10}, 202: {12}, 344: {30}, 345: {31}, 49: {50},
+    }  # fmt: skip
+    assert ttf.single_substitutions(_gsub_font([]).replace(b"GSUB", b"XXXX")) == {}
+
+
+def test_build_tool_names_glyphs_reached_only_through_gsub(monkeypatch, font_buf: bytes) -> None:
+    tool = Path(__file__).resolve().parents[3] / "tools" / "build_glyph_outlines.py"
+    spec = importlib.util.spec_from_file_location("build_glyph_outlines", tool)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    glyphs = ttf.glyphs(font_buf)
+    a, b, c, d, one, am, tail = (_gid(font_buf, ch) for ch in "abcdxyz")
+    # glyph a = mai ek (in the cmap); b replaces a, c replaces b (a chain), d replaces both
+    # a and the digit glyph: two characters, so it is left out of the table. tail replaces
+    # sara am, which fonts never redraw whole elsewhere (TH Sarabun: only its tail part)
+    cmap = {0x0E48: a, 0x31: one, 0x0E33: am}
+    monkeypatch.setattr(mod.ttf, "cmaps", lambda buf: {(3, 1): cmap})
+    subs = {b: {a}, c: {b}, d: {a, one}, tail: {am}}
+    monkeypatch.setattr(mod.ttf, "single_substitutions", lambda buf: subs)
+    out = mod.outlines_of(font_buf)
+    h = {g: ttf.outline_hash(glyphs[g]) for g in (a, b, c, d, tail)}
+    assert out[h[a]] == out[h[b]] == out[h[c]] == {"\u0e48"}
+    assert out[h[d]] == {"\u0e48", "1"}
+    assert h[tail] not in out

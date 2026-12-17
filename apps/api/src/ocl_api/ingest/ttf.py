@@ -112,3 +112,50 @@ def outline_hash(glyph: bytes) -> str | None:
     if key is None or key.startswith(b"composite:"):
         return None
     return hashlib.sha1(key).hexdigest()[:16]
+
+
+def single_substitutions(buf: bytes) -> dict[int, set[int]]:
+    """GSUB single substitutions (lookup type 1, also inside type 7 extensions): output glyph
+    id -> the glyph ids it replaces. Fonts such as Browallia New reach their shifted Thai
+    marks (and alternate digits) only this way: those glyphs have no cmap entry, so this is
+    the only place that says which character they draw. Other lookup types are skipped."""
+    t = tables(buf)
+    if "GSUB" not in t:
+        return {}
+    gsub = t["GSUB"][0]
+    u16 = lambda o: struct.unpack(">H", buf[o : o + 2])[0]  # noqa: E731
+    lookups = gsub + u16(gsub + 8)
+    out: dict[int, set[int]] = {}
+    for li in range(u16(lookups)):
+        lookup = lookups + u16(lookups + 2 + 2 * li)
+        kind = u16(lookup)
+        for si in range(u16(lookup + 4)):
+            sub = lookup + u16(lookup + 6 + 2 * si)
+            if kind == 7:  # extension: the real type and a 32-bit offset
+                if u16(sub + 2) != 1:
+                    continue
+                sub += struct.unpack(">I", buf[sub + 4 : sub + 8])[0]
+            elif kind != 1:
+                continue
+            fmt, covered = u16(sub), _coverage(buf, sub + u16(sub + 2))
+            if fmt == 1:
+                delta = struct.unpack(">h", buf[sub + 4 : sub + 6])[0]
+                pairs = [(g, (g + delta) & 0xFFFF) for g in covered]
+            elif fmt == 2:
+                pairs = [(g, u16(sub + 6 + 2 * i)) for i, g in enumerate(covered)]
+            else:
+                continue
+            for src, dst in pairs:
+                out.setdefault(dst, set()).add(src)
+    return out
+
+
+def _coverage(buf: bytes, o: int) -> list[int]:
+    fmt, n = struct.unpack(">HH", buf[o : o + 4])
+    if fmt == 1:
+        return list(struct.unpack(f">{n}H", buf[o + 4 : o + 4 + 2 * n]))
+    out: list[int] = []
+    for i in range(n):
+        start, end, _ = struct.unpack(">3H", buf[o + 4 + 6 * i : o + 10 + 6 * i])
+        out += range(start, end + 1)
+    return out
