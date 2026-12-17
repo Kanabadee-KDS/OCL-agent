@@ -666,7 +666,8 @@ def run_checks(parts: dict[str, dict[str, Any]]) -> list[Check]:
     mrows = mp.get("rows") or []
     if mrows:
         plo_codes = mp.get("plo_codes") or []
-        covered = {p for r in mrows for p in r.get("plos", [])}
+        # a course marked under "Sub PLO2.1" covers PLO2 too (MIG-3f-1)
+        covered = {q for r in mrows for p in r.get("plos", []) for q in (p, p.split(".")[0])}
         missing = [p for p in plo_codes if p not in covered]
         checks.append(
             Check(

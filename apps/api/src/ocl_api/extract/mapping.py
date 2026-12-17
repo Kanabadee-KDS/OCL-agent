@@ -17,9 +17,15 @@ from typing import Any
 from ocl_api.extract.base import PartResult, chapter, meta, subsection, tables
 from ocl_api.ingest.model import Document, Table
 
-RE_PLO_COL = re.compile(r"^\s*PLO\s?(\d+)\s*$", re.I)
+RE_PLO_COL = re.compile(r"^\s*PLO\s?(\d+)\*?\s*$", re.I)  # "PLO4*" carries a footnote
+RE_SUB_PLO_COL = re.compile(r"^\s*(?:sub\s*)?PLO\s?(\d+)\.(\d+)\*?\s*$", re.I)
 RE_COURSE = re.compile(r"^\s*([ก-ฮ]{2,4}\s?\d{3}(?:-\d)?)\s*(.*)$")
-MARKS = {"●", "✓", "✔", "√", "x", "X", "■", "☑", "◉", "•"}
+# "⚫" (U+26AB) is what Word's own bullet becomes in several books; "!" is the text layer of a
+# symbol-font bullet that some exporters write without a symbol font name (MIG-3f-1: every
+# "!" cell in a PLO mapping table of the 60 books is a drawn ● on the page)
+MARKS = {"●", "⚫", "⬤", "!", "✓", "✔", "√", "x", "X", "■", "☑", "◉", "•"}
+# Wingdings codes ingestion has no entry for but that are drawn as a bullet in mapping tables
+SYMBOL_MARKS = re.compile(r"(?:⟨sym wingdings:B7⟩\s*)+")
 
 
 def _plo_columns(t: Table) -> tuple[int, dict[int, str]] | None:
@@ -37,14 +43,52 @@ def _plo_columns(t: Table) -> tuple[int, dict[int, str]] | None:
 
 def _is_mark(cell: str) -> bool:
     c = (cell or "").strip()
-    return bool(c) and (c in MARKS or all(ch in MARKS for ch in c))
+    return bool(c) and (
+        c in MARKS or all(ch in MARKS for ch in c) or bool(SYMBOL_MARKS.fullmatch(c))
+    )
+
+
+def _course_rows(t: Table, header_i: int) -> list[list[str]]:
+    return [r for r in t.rows[header_i + 1 :] if RE_COURSE.match((r[0] or "").strip())]
+
+
+def mark_columns(t: Table, header_i: int, cols: dict[int, str]) -> dict[int, str]:
+    """{col: 'PLOn' or 'PLOn.m'} for every column that holds a mark (MIG-3f-1).
+
+    The PLO header row alone is not enough: (1) a row of Sub-PLO headers ("Sub PLO2.1") under
+    a merged PLO cell names the real columns; (2) PDF column detection can put the marks one
+    column left of their header (header text centred in a span of 3, marks in the span's
+    first column); (3) a merged PLO cell spans empty header cells to its right."""
+    out = dict(cols)
+    if header_i + 1 < len(t.rows):
+        for j, c in enumerate(t.rows[header_i + 1]):
+            m = RE_SUB_PLO_COL.match(c or "")
+            if m and j > 0:
+                out[j] = f"PLO{m.group(1)}.{m.group(2)}"
+    marked = sorted(
+        {j for r in _course_rows(t, header_i) for j, c in enumerate(r) if j > 0 and _is_mark(c)}
+    )
+    off = [j for j in marked if j not in out]
+    shift = bool(off) and sum((j + 1) in cols for j in off) * 2 > len(off)
+    header = t.rows[header_i]
+    for j in off:
+        if shift and (j + 1) in out:
+            out[j] = out[j + 1]
+        elif not (header[j] if j < len(header) else "").strip():
+            # an empty header cell is part of the merged PLO cell on its left; a cell with
+            # text we cannot read is left out rather than guessed
+            left = [k for k in out if k < j]
+            if left:
+                out[j] = out[max(left)]
+    return out
 
 
 def parse_mapping_table(t: Table) -> list[dict[str, Any]]:
     found = _plo_columns(t)
     if not found:
         return []
-    header_i, cols = found
+    header_i, header_cols = found
+    cols = mark_columns(t, header_i, header_cols)
     rows: list[dict[str, Any]] = []
     group: str | None = None
     for row in t.rows[header_i + 1 :]:
@@ -55,7 +99,9 @@ def parse_mapping_table(t: Table) -> list[dict[str, Any]]:
         if not m:
             group = first
             continue
-        plos = [name for j, name in cols.items() if j < len(row) and _is_mark(row[j])]
+        plos = sorted(
+            {name for j, name in cols.items() if j < len(row) and _is_mark(row[j])}, key=_plo_key
+        )
         rows.append(
             {
                 "course_code": re.sub(r"\s+", "", m.group(1)),
@@ -91,18 +137,25 @@ def extract_mapping(doc: Document, gateway=None) -> PartResult:  # noqa: ARG001 
         res.notes.append("no course × PLO table with marks found in chapter 4")
         res.data.update(extract_ksec_mapping(doc))
         res.data["ksec_count"] = len(res.data["ksec_rows"])
+        _plo_rows_from_ksec(res)
         return res
-    # the biggest marked table defines the PLO set (4.1); other tables join only when they
-    # share that exact set (split-per-group layouts), which keeps the 4-ด้าน table (4.2) out
+    # the biggest marked table defines the PLO set (4.1); other tables join when they share
+    # that exact set (split-per-group layouts) or carry PLO columns no accepted table has (a
+    # wide table split by columns: PLO1–2 on one page, PLO3–7 on the next · MIG-3f-1). A
+    # partly overlapping set (the 4-ด้าน table) stays out.
     primary = max(marked, key=lambda m: len(m[2]))
-    plo_set = set(primary[1].values())
+    groups = [set(primary[1].values())]
     best: list[dict[str, Any]] = []
-    for t, cols, rows in marked:
-        if set(cols.values()) == plo_set:
+    for t, cols, rows in [primary, *(m for m in marked if m is not primary)]:
+        s = set(cols.values())
+        if s in groups:
+            best.extend(rows)
+        elif s.isdisjoint(set().union(*groups)):
+            groups.append(s)
             best.extend(rows)
         else:
-            res.notes.append(f"skipped table p.{t.page} with PLO columns {sorted(cols.values())}")
-    best_cols = primary[1]
+            res.notes.append(f"skipped table p.{t.page} with PLO columns {sorted(s)}")
+    best_cols = {i: c for i, c in enumerate(sorted(set().union(*groups), key=_plo_key))}
     # merge duplicates (same course listed twice keeps the union of marks)
     merged: dict[str, dict[str, Any]] = {}
     for r in best:
@@ -112,13 +165,44 @@ def extract_mapping(doc: Document, gateway=None) -> PartResult:  # noqa: ARG001 
             )
         else:
             merged[r["course_code"]] = r
-    res.data["plo_codes"] = sorted(best_cols.values(), key=_plo_key)
+    codes = set(best_cols.values()) | {p for r in merged.values() for p in r["plos"]}
+    res.data["plo_codes"] = sorted(codes, key=_plo_key)
     res.data["rows"] = list(merged.values())
     res.data["count"] = len(merged)
     res.data["unmapped_courses"] = [r["course_code"] for r in merged.values() if not r["plos"]]
     res.data.update(extract_ksec_mapping(doc))
     res.data["ksec_count"] = len(res.data["ksec_rows"])
     return res
+
+
+def _plo_rows_from_ksec(res: PartResult) -> None:
+    """Books whose only Curriculum Mapping is the 4.2 table (PLO × K/S/E/C cells holding item
+    numbers, no ● column per PLO): a course with any item under a PLO's columns is mapped to
+    that PLO. Flagged inferred so the reviewer sees it was not a mark in the book (MIG-3f-1)."""
+    ks = res.data.get("ksec_rows") or []
+    rows = [
+        {
+            "course_code": r["course_code"],
+            "course_name": r.get("course_name"),
+            "group": r.get("group"),
+            "plos": list(r.get("plos") or []),
+            "meta": {
+                **r["meta"],
+                "confidence": "medium",
+                "inferred": True,
+                "note": "อนุมานจากตาราง 4.2: มีเลขข้อ K/S/E/C ในคอลัมน์ของ PLO นั้น",
+            },
+        }
+        for r in ks
+        if r.get("plos")
+    ]
+    if not rows:
+        return
+    res.data["rows"] = rows
+    res.data["plo_codes"] = sorted({p for r in rows for p in r["plos"]}, key=_plo_key)
+    res.data["count"] = len(rows)
+    res.data["unmapped_courses"] = []
+    res.notes.append(f"course × PLO inferred from the 4.2 table for {len(rows)} courses")
 
 
 RE_KSEC_HEADER = re.compile(r"^\s*([KSEC])\s?(\d+)\*?\s*$")
@@ -253,6 +337,6 @@ def extract_ksec_mapping(doc: Document) -> dict[str, Any]:
     return {"ksec_columns": columns, "ksec_rows": list(merged.values())}
 
 
-def _plo_key(code: str) -> int:
-    m = re.search(r"\d+", code)
-    return int(m.group()) if m else 0
+def _plo_key(code: str) -> tuple[int, ...]:
+    """'PLO2' < 'PLO2.1' < 'PLO10'."""
+    return tuple(int(n) for n in re.findall(r"\d+", code)) or (0,)

@@ -906,6 +906,149 @@ def test_mapping_42_pdf_phantom_column_is_deduped() -> None:
     assert row["by_column"] == {"K2": ["K2-1"], "E2": ["E1-7"]}, "phantom column 5 duplicates K2"
 
 
+def _map_doc(*tables_: Table) -> Document:
+    blocks = [
+        H("หมวดที่ 4 โครงสร้างหลักสูตร รายวิชา และหน่วยกิต", 1, 40),
+        H("4. แผนที่กระจายความรับผิดชอบ", 2, 60),
+        *tables_,
+    ]
+    return Document(source_name="m.pdf", source_type="pdf", blocks=blocks)
+
+
+def _plos(doc: Document) -> dict[str, list[str]]:
+    from ocl_api.extract.mapping import extract_mapping
+
+    return {r["course_code"]: r["plos"] for r in extract_mapping(doc).data["rows"]}
+
+
+def test_mapping_marks_drawn_by_other_glyphs() -> None:
+    """MIG-3f-1: ⚫ (Word bullet), '!' (symbol bullet without a symbol font name) and an
+    unmapped Wingdings B7 placeholder are all the ● of the page (13 books had 0 rows)."""
+    t = Table(
+        rows=[
+            ["ชุดวิชา/รายวิชา", "ผลลัพธ์การเรียนรู้ของหลักสูตร", "", ""],
+            ["", "PLO1", "PLO2", "PLO3"],
+            ["มศว191 การเรียนรู้", "⚫", "", ""],
+            ["มศว192 ภาษาไทย", "!", "", "!"],
+            ["มศว193 การฟัง", "", "⟨sym wingdings:B7⟩", ""],
+            ["มศว194 การอ่าน", "", "1,2", ""],
+        ],
+        page=60,
+    )
+    assert _plos(_map_doc(t)) == {
+        "มศว191": ["PLO1"],
+        "มศว192": ["PLO1", "PLO3"],
+        "มศว193": ["PLO2"],
+        "มศว194": [],
+    }
+
+
+def test_mapping_sub_plo_header_row_names_the_columns() -> None:
+    t = Table(
+        rows=[
+            ["ชุดวิชา/รายวิชา", "ผลลัพธ์การเรียนรู้ของหลักสูตร", "", "", "", ""],
+            ["", "PLO1", "PLO2", "", "PLO3", "PLO4"],
+            ["", "", "Sub PLO2.1", "Sub PLO2.2", "", ""],
+            ["2.2 วิชาพื้นฐานสาขา", "", "", "", "", ""],
+            ["ผส201 แรงบันดาลใจ", "", "●", "●", "", "●"],
+            ["ผส202 ธุรกิจ", "●", "", "●", "●", ""],
+        ],
+        page=82,
+    )
+    from ocl_api.extract.mapping import extract_mapping
+
+    r = extract_mapping(_map_doc(t))
+    rows = {x["course_code"]: x for x in r.data["rows"]}
+    assert rows["ผส201"]["plos"] == ["PLO2.1", "PLO2.2", "PLO4"]
+    assert rows["ผส202"]["plos"] == ["PLO1", "PLO2.2", "PLO3"]
+    assert rows["ผส201"]["group"] == "2.2 วิชาพื้นฐานสาขา"
+    checks = {c.key: c for c in run_checks({"mapping": r.data, "courses": {}})}
+    assert checks["plo_covered"].status == "pass", "PLO2 is covered through its Sub-PLOs"
+
+
+def test_mapping_marks_one_column_left_of_their_header() -> None:
+    """PDF column detection puts the header text in the middle of a 3-column span and the
+    marks in its first column (header at 2, 5, 8 · marks at 1, 4, 7)."""
+    t = Table(
+        rows=[
+            ["ชุดวิชา/รายวิชา", "", "ผลลัพธ์การเรียนรู้ของหลักสูตร", "", "", "", "", "", "", ""],
+            ["", "", "PLO1", "", "", "PLO2", "", "", "PLO3", ""],
+            ["ศษ111 การศึกษา", "●", "", "", "", "", "", "●", "", ""],
+            ["ศษ121 ฝึกประสบการณ์", "●", "", "", "●", "", "", "●", "", ""],
+        ],
+        page=72,
+    )
+    assert _plos(_map_doc(t)) == {"ศษ111": ["PLO1", "PLO3"], "ศษ121": ["PLO1", "PLO2", "PLO3"]}
+
+
+def test_mapping_header_with_footnote_mark_and_unreadable_header() -> None:
+    t = Table(
+        rows=[
+            ["ชุดวิชา/รายวิชา", "ผลลัพธ์การเรียนรู้ของหลักสูตร", "", "", "", ""],
+            ["", "PLO1", "PLO2", "PLO3", "PLO4*", "ผลลัพธ์อื่น"],
+            ["สธ101 สาธารณสุข", "", "", "●", "●", "●"],
+        ],
+        page=67,
+    )
+    assert _plos(_map_doc(t)) == {"สธ101": ["PLO3", "PLO4"]}, (
+        "PLO4* is PLO4; a header we cannot read is not inherited from PLO4"
+    )
+
+
+def test_mapping_table_split_by_columns_across_pages() -> None:
+    """PLO1–2 on one page and PLO3–4 on the next: both halves join (they used to be dropped
+    as a 'different PLO set')."""
+    left = Table(
+        rows=[
+            ["ชุดวิชา/รายวิชา", "ผลลัพธ์การเรียนรู้ของหลักสูตร", ""],
+            ["", "PLO1", "PLO2"],
+            ["อป111 พื้นฐาน", "●", ""],
+            ["อป112 การผลิต", "", "●"],
+        ],
+        page=79,
+    )
+    right = Table(
+        rows=[
+            ["ชุดวิชา/รายวิชา", "ผลลัพธ์การเรียนรู้ของหลักสูตร", "", ""],
+            ["", "PLO3", "PLO4", "PLO5"],
+            ["อป111 พื้นฐาน", "●", "", ""],
+            ["อป112 การผลิต", "", "", "●"],
+            ["อป211 วัสดุ", "●", "●", "●"],
+        ],
+        page=80,
+    )
+    from ocl_api.extract.mapping import extract_mapping
+
+    r = extract_mapping(_map_doc(left, right))
+    assert {x["course_code"]: x["plos"] for x in r.data["rows"]} == {
+        "อป111": ["PLO1", "PLO3"],
+        "อป112": ["PLO2", "PLO5"],
+        "อป211": ["PLO3", "PLO4", "PLO5"],
+    }
+    assert r.data["plo_codes"] == ["PLO1", "PLO2", "PLO3", "PLO4", "PLO5"]
+
+
+def test_mapping_plo_rows_inferred_from_42_when_no_41_table() -> None:
+    t = Table(
+        rows=[
+            ["ชุดวิชา/รายวิชา", "ผลลัพธ์การเรียนรู้ของหลักสูตร", "", "", "", "", "", "", ""],
+            ["", "PLO1", "", "", "", "PLO2", "", "", ""],
+            ["", "K1", "S1", "E1", "C1", "K2", "S2", "E2", "C2"],
+            ["นจท102 ความรู้", "", "", "", "", "1,2", "1", "1", "3,4"],
+            ["นจท201 จรรยาบรรณ", "1", "", "", "", "4", "", "", ""],
+        ],
+        page=58,
+    )
+    from ocl_api.extract.mapping import extract_mapping
+
+    r = extract_mapping(_map_doc(t))
+    rows = {x["course_code"]: x for x in r.data["rows"]}
+    assert rows["นจท102"]["plos"] == ["PLO2"] and rows["นจท201"]["plos"] == ["PLO1", "PLO2"]
+    assert rows["นจท102"]["meta"]["inferred"] is True
+    assert rows["นจท102"]["meta"]["confidence"] == "medium"
+    assert r.data["plo_codes"] == ["PLO1", "PLO2"]
+
+
 def test_approval_rows_blank_and_wrapped() -> None:
     from ocl_api.extract.approval import extract_approval, parse_date
     from ocl_api.extract.render import render_approval
