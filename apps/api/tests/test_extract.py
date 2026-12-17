@@ -1558,3 +1558,114 @@ def test_info_fewshot_matches_missing_fields_and_falls_back(monkeypatch) -> None
     assert len(calls) == 2 and calls[1] is None
     assert r.data["values"]["degree_full_en"] == "Bachelor of Science Program in Testing"
     assert any("ถามซ้ำโดยไม่ใช้ตัวอย่าง" in n for n in r.notes)
+
+
+def _geo_words(page: int, y: int, *items: tuple[int, str]) -> list[list]:
+    """Words [page, x0, x1, y, text] centred at x."""
+    return [[page, x - 3, x + 3, y, text] for x, text in items]
+
+
+def _ksec_geo_table() -> Table:
+    """A 4.2 table whose K/S/E/C/L headers the PDF reader lost ('K S E C L' in one cell, no
+    numbers) and whose values ran together; the words still sit under their headers."""
+    rows = [
+        ["ชุดวิชา/รายวิชา", "ผลลัพธ์การเรียนรู้ของหลักสูตร", "", "", ""],
+        ["", "PLO1", "", "PLO2", ""],
+        ["", "K S E C L", "", "K S E1 C", ""],
+        ["ศษ251 การพัฒนาหลักสูตร", "4,5 1 1,2", "", "1,3 3", ""],
+        ["", "", "", "2", ""],  # wrapped cell of ศษ251
+        ["81 12", "", "", "", ""],  # a stray line: no course, values ignored
+    ]
+    words = [
+        *_geo_words(81, 25, (110, "PLO1"), (210, "PLO2")),
+        *_geo_words(81, 35, (72, "K"), (92, "S"), (112, "E"), (132, "C"), (152, "L")),
+        *_geo_words(81, 35, (172, "K"), (192, "S"), (212, "E1"), (232, "C")),
+        *_geo_words(81, 45, (92, "4,5"), (112, "1"), (152, "1,2"), (172, "1,3"), (232, "3")),
+        *_geo_words(81, 65, (192, "2")),
+        *_geo_words(81, 75, (212, "12")),
+    ]
+    bands = [[81, 10, 20], [81, 20, 30], [81, 30, 40], [81, 40, 60], [81, 60, 70], [81, 70, 80]]
+    return Table(rows=rows, page=81, geo={"rows": bands, "words": words})
+
+
+def test_mapping_42_reads_values_under_the_header_they_sit_under() -> None:
+    """MIG-3f-3b-3: with Table.geo a value belongs to the nearest K/S/E/C/L header by x; a
+    header's PLO number comes from the PLO word above it ('E1' printed under PLO2 is E2).
+    L is read too (7 books had an empty Mapping KSEC because these headers were lost)."""
+    from ocl_api.extract.mapping import extract_mapping
+
+    r = extract_mapping(_map_doc(_ksec_geo_table()))
+    (row,) = r.data["ksec_rows"]
+    assert row["course_code"] == "ศษ251"
+    assert row["by_column"] == {
+        "S1": ["S1-4", "S1-5"],
+        "E1": ["E1-1"],
+        "L1": ["L1-1", "L1-2"],
+        "K2": ["K2-1", "K2-3"],
+        "S2": ["S2-2"],
+        "C2": ["C2-3"],
+    }
+    assert r.data["ksec_columns"] == ["K1", "S1", "E1", "C1", "L1", "K2", "S2", "E2", "C2"]
+
+
+def test_mapping_42_geo_continuation_page_and_header_numbers() -> None:
+    """MIG-3f-3b-3: a continuation page without a header gets the header page's geo too; a
+    group with no PLO word above it keeps its written number ('PL07' is no PLO word) and
+    'K5' under Sub-PLO 'PLO5.1' stays K5."""
+    from ocl_api.extract.mapping import extract_mapping
+
+    head = Table(
+        rows=[
+            ["ชุดวิชา/รายวิชา", "ผลลัพธ์การเรียนรู้ของหลักสูตร", "", ""],
+            ["", "PLO1", "PLO5", "PL07"],
+            ["", "K1 S1", "K5 S5", "K7 S7"],
+            ["ศษ111 ความเป็นครู", "1", "2", "3"],
+        ],
+        page=10,
+        geo={
+            "rows": [[10, 10, 20], [10, 20, 30], [10, 30, 40], [10, 40, 50]],
+            "words": [
+                *_geo_words(10, 25, (110, "PLO1"), (210, "PLO5.1")),
+                *_geo_words(10, 35, (100, "K1"), (120, "S1"), (200, "K5"), (220, "S5")),
+                *_geo_words(10, 35, (300, "K7"), (320, "S7")),
+                *_geo_words(10, 45, (100, "1"), (220, "2"), (320, "3")),
+            ],
+        },
+    )
+    cont = Table(
+        rows=[["ศษ112 การพัฒนาหลักสูตร", "1,2", "", "4"]],
+        page=11,
+        geo={"rows": [[11, 10, 20]], "words": _geo_words(11, 15, (120, "1,2"), (300, "4"))},
+    )
+    rows = {r["course_code"]: r["by_column"] for r in extract_mapping(_map_doc(head, cont)).data["ksec_rows"]}  # fmt: skip
+    assert rows == {
+        "ศษ111": {"K1": ["K1-1"], "S5": ["S5-2"], "S7": ["S7-3"]},
+        "ศษ112": {"S1": ["S1-1", "S1-2"], "K7": ["K7-4"]},
+    }
+
+
+def test_mapping_42_geo_row_running_on_under_a_repeated_header() -> None:
+    """MIG-3f-3b-3: the last course of a page runs onto the next page, where the header is
+    repeated and the rest of its values sit in a row with an empty first cell right under it
+    (25540091103396 ชว222 p.86 → p.87); that row belongs to the course, not to the header."""
+    from ocl_api.extract.mapping import extract_mapping
+
+    def page(no: int, body: list[list[str]], values: list[list]) -> Table:
+        head = [["ชุดวิชา/รายวิชา", "", ""], ["", "PLO1", "PLO2"], ["", "K1 S1", "K2 S2"]]
+        words = [
+            *_geo_words(no, 25, (110, "PLO1"), (210, "PLO2")),
+            *_geo_words(no, 35, (100, "K1"), (120, "S1"), (200, "K2"), (220, "S2")),
+            *values,
+        ]
+        bands = [[no, 10, 20], [no, 20, 30], [no, 30, 40]]
+        bands += [[no, 40 + 10 * i, 50 + 10 * i] for i in range(len(body))]
+        return Table(rows=head + body, page=no, geo={"rows": bands, "words": words})
+
+    p86 = page(86, [["ชว222 สัตว์ไม่มีกระดูกสันหลัง", "1,", "1,"]], _geo_words(86, 45, (100, "1,"), (200, "1,")))  # fmt: skip
+    p87 = page(
+        87,
+        [["", "", "2"], ["ชว297 ปฏิบัติการ", "1", ""]],
+        [*_geo_words(87, 45, (200, "2")), *_geo_words(87, 55, (120, "1"))],
+    )
+    rows = {r["course_code"]: r["by_column"] for r in extract_mapping(_map_doc(p86, p87)).data["ksec_rows"]}  # fmt: skip
+    assert rows == {"ชว222": {"K1": ["K1-1"], "K2": ["K2-1", "K2-2"]}, "ชว297": {"S1": ["S1-1"]}}

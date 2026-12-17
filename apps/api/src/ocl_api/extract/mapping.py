@@ -129,6 +129,19 @@ def _last_page(t: Table) -> int | None:
     return None if t.page is None else t.page + max(t.merged_from, 1) - 1
 
 
+def _head_geo(t: Table, n_head: int) -> dict[str, Any] | None:
+    """The header rows' bands and the words inside them, to be carried to a continuation."""
+    if not t.geo or len(t.geo.get("rows", [])) != len(t.rows):
+        return None
+    bands = t.geo["rows"][:n_head]
+    words = [
+        w
+        for w in t.geo["words"]
+        if any(w[0] == b[0] and b[1] - 1 <= w[3] <= b[2] + 1 for b in bands)
+    ]
+    return {"rows": bands, "words": words}
+
+
 def with_carried_headers(candidates: list[Table]) -> list[Table]:
     """A mapping table that runs onto the next page often has no header there; the page was
     skipped and its courses lost (25480091109069 p.60 · 25690094023601 p.53 · MIG-3f-3).
@@ -137,11 +150,14 @@ def with_carried_headers(candidates: list[Table]) -> list[Table]:
     out: list[Table] = []
     # header rows, n_cols, last page covered (ingest merges a table running over pages)
     head: tuple[list[list[str]], int, int | None] | None = None
+    head_geo: dict[str, Any] | None = None
     for t in candidates:
         found = _plo_columns(t)
         if found:
-            hrows = t.rows[: _header_end(t, found[0])]
+            n_head = _header_end(t, found[0])
+            hrows = t.rows[:n_head]
             head = (hrows, t.n_cols, _last_page(t))
+            head_geo = _head_geo(t, n_head)
             out.append(t)
             continue
         has_courses = any(RE_COURSE.match((r[0] or "").strip()) for r in t.rows)
@@ -154,14 +170,29 @@ def with_carried_headers(candidates: list[Table]) -> list[Table]:
             and 0 <= t.page - head[2] <= 1
         ):
             body = list(t.rows)
+            dropped = 0
             while (
                 body
                 and not RE_COURSE.match((body[0][0] or "").strip())
                 and ((body[0][0] or "").strip() == (head[0][0][0] or "").strip())
             ):
                 body.pop(0)  # a repeated title row without the PLO row
+                dropped += 1
+            geo = None
+            if head_geo is not None and t.geo and len(t.geo["rows"]) == len(t.rows):
+                # header bands and words from the header page, body from this one (3b-3)
+                geo = {
+                    "rows": [*head_geo["rows"], *t.geo["rows"][dropped:]],
+                    "words": [*head_geo["words"], *t.geo["words"]],
+                }
             out.append(
-                Table(rows=[*head[0], *body], page=t.page, merged_from=t.merged_from, ocr=t.ocr)
+                Table(
+                    rows=[*head[0], *body],
+                    page=t.page,
+                    merged_from=t.merged_from,
+                    ocr=t.ocr,
+                    geo=geo,
+                )
             )
             head = (head[0], head[1], _last_page(t))
             continue
@@ -394,6 +425,122 @@ def _split_merged_cells(
     return out
 
 
+RE_GEO_DOMAIN = re.compile(r"^([KSECL])(\d+)?(?:[.\-]\d+)*\*?$")
+RE_GEO_PLO = re.compile(r"^(?:Sub)?PLO\s?(\d+(?:\.\d+)?)\*?$", re.I)
+RE_GEO_VALUE = re.compile(r"^[\d.,\-–]*\d[\d.,\-–]*$")
+
+
+def _in_band(w: list, band: list) -> bool:
+    return w[0] == band[0] and band[1] - 1 <= w[3] <= band[2] + 1
+
+
+def geo_headers(t: Table, header_i: int) -> list[tuple[float, str, str]] | None:
+    """K/S/E/C/L columns of a 4.2 table read from word positions (MIG-3f-3b-3): (x centre,
+    letter, PLO number) in x order, or None when the table has no geo or under 4 headers.
+
+    The PDF reader can lose these headers (one cell 'K1 S1 E1 C1 K2', or 'K S E C L' with no
+    number) while every header word still sits at its own x. Words are grouped per PLO (a new
+    group at each K or repeated letter) and a group takes the number of the PLO header word
+    above it, so 'E2' printed under PLO3 is read as E3; with no PLO word above, the written
+    number is used, and 'K5' under Sub-PLO 'PLO5.1' stays K5."""
+    if not t.geo or len(t.geo.get("rows", [])) != len(t.rows):
+        return None
+    bands = t.geo["rows"][: _header_end(t, header_i)]
+    words = [w for w in t.geo["words"] if any(_in_band(w, b) for b in bands)]
+    doms = sorted(
+        ((w[1] + w[2]) / 2, m.group(1).upper(), m.group(2))
+        for w in words
+        if (m := RE_GEO_DOMAIN.match(w[4]))
+    )
+    if len(doms) < 4:
+        return None
+    plos = [((w[1] + w[2]) / 2, m.group(1)) for w in words if (m := RE_GEO_PLO.match(w[4]))]
+    groups: list[list[tuple[float, str, str | None]]] = []
+    for d in doms:
+        prev = groups[-1][-1] if groups else None
+        # a PLO's columns start at K; a letter already in the group also starts a new one.
+        # The written number does not: 'K2 S2 E1 C1' under one PLO (25530091102089) is one group
+        if prev is None or d[1] == "K" or d[1] in {x[1] for x in groups[-1]}:
+            groups.append([d])
+        else:
+            groups[-1].append(d)
+    xs = [x for x, _, _ in doms]
+    gaps = sorted(b - a for a, b in zip(xs, xs[1:], strict=False) if b - a > 2)
+    half = (gaps[len(gaps) // 2] if gaps else 20.0) / 2
+    out: list[tuple[float, str, str]] = []
+    for g in groups:
+        mid = sum(x for x, _, _ in g) / len(g)
+        # only a PLO word printed above this group counts: 'PL07' (zero) in 25390091100249
+        # is no PLO word, and its group must not take PLO6's number from the next span
+        above = [p for p in plos if g[0][0] - half <= p[0] <= g[-1][0] + half]
+        number = min(above, key=lambda p: abs(p[0] - mid))[1] if above else None
+        for x, letter, written in g:
+            n = number or written
+            if number and written and number.split(".")[0] == written:
+                n = written  # 'K5' under Sub-PLO 'PLO5.1' stays K5, as the KSEC list has it
+            if n:
+                out.append((x, letter, n))
+    return out if len(out) >= 4 else None
+
+
+def _parse_ksec_geo(
+    t: Table, header_i: int, heads: list[tuple[float, str, str]], carry: dict[str, Any] | None
+) -> list[dict[str, Any]]:
+    """4.2 rows with every number placed under the nearest header by x. Courses, names and
+    groups still come from the row text; a row without a course continues the one above."""
+    xs = [x for x, _, _ in heads]
+    gaps = sorted(b - a for a, b in zip(xs, xs[1:], strict=False) if b - a > 2)
+    gap = gaps[len(gaps) // 2] if gaps else 20.0  # median column pitch
+    lo, hi = xs[0] - 0.8 * gap, xs[-1] + 0.8 * gap
+    hdr_end = _header_end(t, header_i)
+    rows: list[dict[str, Any]] = []
+    group: str | None = None
+    cur = carry
+    words = t.geo["words"]
+    for i in range(header_i + 1, len(t.rows)):
+        row, band = t.rows[i], t.geo["rows"][i]
+        if i < hdr_end and any(
+            _in_band(w, band) and (RE_GEO_DOMAIN.match(w[4]) or RE_GEO_PLO.match(w[4]))
+            for w in words
+        ):
+            continue  # header rows; a values-only row under a repeated header is the
+            # previous page's last course running on (25540091103396 ชว222 p.86 → p.87)
+        vals = [
+            w
+            for w in words
+            if _in_band(w, band) and RE_GEO_VALUE.match(w[4]) and lo <= (w[1] + w[2]) / 2 <= hi
+        ]
+        first = (row[0] or "").strip()
+        m = RE_COURSE.match(first)
+        if m:
+            cur = {
+                "course_code": re.sub(r"\s+", "", m.group(1)),
+                "course_name": m.group(2).strip() or None,
+                "group": group,
+                "by_column": {},
+                "meta": meta("high", band[0], " | ".join(c for c in row if c)[:160]),
+            }
+            rows.append(cur)
+        elif first and not vals:
+            group = first
+            continue
+        elif first or not vals or any(RE_COURSE.match((c or "").strip()) for c in row[1:]):
+            # only a row with an empty first cell continues the course above; text there that
+            # is not a course code (a stray '81 12' line, 25540091103396 p.81) gives nothing,
+            # nor does a row whose courses landed in other cells (25630094000248 p.82)
+            continue
+        if cur is None:
+            continue
+        cells: dict[tuple[str, str], list[str]] = {}
+        for w in sorted(vals, key=lambda w: (w[3], w[1])):
+            _, letter, n = min(heads, key=lambda h: abs(h[0] - (w[1] + w[2]) / 2))
+            cells.setdefault((letter, n), []).append(w[4])
+        for (letter, n), parts in cells.items():
+            lst = cur["by_column"].setdefault(f"{letter}{n}", [])
+            lst.extend(c for c in cell_codes(" ".join(parts), letter, n) if c not in lst)
+    return rows
+
+
 def parse_ksec_mapping_table(t: Table, carry: dict[str, Any] | None) -> list[dict[str, Any]]:
     """Rows of a 4.2 table. `carry` is the last course of the previous table so a row
     whose course cell is empty (page break / wrapped cell) continues it."""
@@ -401,6 +548,9 @@ def parse_ksec_mapping_table(t: Table, carry: dict[str, Any] | None) -> list[dic
     if not found:
         return []
     header_i, plo_cols = found
+    heads = geo_headers(t, header_i)
+    if heads:
+        return _parse_ksec_geo(t, header_i, heads, carry)
     cols = _ksec_columns(t, header_i)
     if not cols:
         return []
@@ -465,11 +615,16 @@ def extract_ksec_mapping(doc: Document) -> dict[str, Any]:
         found = _plo_columns(t)
         if not found:
             continue
-        cols = _ksec_columns(t, found[0])
-        if not cols:
+        heads = geo_headers(t, found[0])
+        cols = None if heads else _ksec_columns(t, found[0])
+        if not heads and not cols:
             continue
-        for letter, n, _inherited in cols.values():
-            key = f"{letter}{n}"
+        keys = (
+            [f"{letter}{n}" for _, letter, n in heads]
+            if heads
+            else [f"{letter}{n}" for letter, n, _inherited in cols.values()]
+        )
+        for key in keys:
             if key not in columns:
                 columns.append(key)
         parsed = parse_ksec_mapping_table(t, carry)
