@@ -653,7 +653,7 @@ class CurriculumStore:
                 "total_credits": v.get("total_credits"),
                 "plo_count": len(get_path(data.get("3"), "plo.plos") or []),
                 "course_count": len(get_path(data.get("4"), "courses.courses") or []),
-                "ksec": {c: cats.count(c) for c in "KSEC"},
+                "ksec": {c: cats.count(c) for c in "KSECL"},
             })  # fmt: skip
         n = len(items)
         counts = {st: sum(i["status"] == st for i in items) for st in STATUSES}

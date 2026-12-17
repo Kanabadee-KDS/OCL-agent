@@ -147,8 +147,8 @@ def _ksec_checks(ks: dict[str, Any], plos: list[dict[str, Any]]) -> list[Check]:
         f"{it['code']}@{p['code']}"
         for p in kplos
         for it in p.get("items") or []
-        if re.match(r"[KSEC](\d+)", it["code"])
-        and re.match(r"[KSEC](\d+)", it["code"]).group(1)
+        if re.match(r"[KSECL](\d+)", it["code"])
+        and re.match(r"[KSECL](\d+)", it["code"]).group(1)
         != re.sub(r"\D", "", p["code"].split(".")[0])
     ]
     if cross:

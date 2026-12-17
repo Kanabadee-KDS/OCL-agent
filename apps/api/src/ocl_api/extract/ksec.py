@@ -16,9 +16,10 @@ from typing import Any
 from ocl_api.extract.base import PartResult, chapter, meta
 from ocl_api.ingest.model import Block, Document, Paragraph, Table
 
-RE_CAT_HEADER = re.compile(r"\(\s*([KSEC])\s*\)")
+# L = ด้านวิทยาการการจัดการเรียนรู้, the 5th ด้าน of education books (16 of 60 migration books)
+RE_CAT_HEADER = re.compile(r"\(\s*([KSECL])\s*\)")
 RE_PLO_CELL = re.compile(r"^\s*(PLO\s?\d+(?:\.\d+)?)\s*[:：.)]?\s*(.*)$", re.I | re.S)
-RE_CODE = re.compile(r"(?<![A-Za-z])([KSEC])\s?(\d+(?:\s?[-.]\s?\d+)+)\s*[:：]?\s*")
+RE_CODE = re.compile(r"(?<![A-Za-z])([KSECL])\s?(\d+(?:\s?[-.]\s?\d+)+)\s*[:：]?\s*")
 RE_SUBTYPE = re.compile(r"^\s*(?:ทักษะ|คุณลักษณะ)?\s*(ทั่วไป|ลักษณะเฉพาะ|เฉพาะ)\s*$")
 RE_PLAN = re.compile(r"(แผน\s*\d+(?:\.\d+)?(?:\s*แบบ\S+)?)")
 
@@ -37,7 +38,13 @@ def clean_plan(raw: str | None) -> str | None:
     return plan.strip(" \t()[]{}<>,.:;\"'") or None
 
 
-CATEGORY_TH = {"K": "ความรู้", "S": "ทักษะ", "E": "จริยธรรม", "C": "คุณลักษณะ"}
+CATEGORY_TH = {
+    "K": "ความรู้",
+    "S": "ทักษะ",
+    "E": "จริยธรรม",
+    "C": "คุณลักษณะ",
+    "L": "วิทยาการการจัดการเรียนรู้",
+}
 
 
 def normalize_code(letter: str, numbers: str) -> str:
@@ -198,8 +205,8 @@ def extract_ksec(doc: Document, gateway=None) -> PartResult:  # noqa: ARG001 - n
 
 
 def _code_key(code: str) -> tuple:
-    m = re.match(r"([KSEC])-?(.*)", code)
-    order = {"K": 0, "S": 1, "E": 2, "C": 3}
+    m = re.match(r"([KSECL])-?(.*)", code)
+    order = {"K": 0, "S": 1, "E": 2, "C": 3, "L": 4}
     nums = tuple(int(x) for x in re.findall(r"\d+", m.group(2))) if m else ()
     return (order.get(m.group(1), 9) if m else 9, nums)
 

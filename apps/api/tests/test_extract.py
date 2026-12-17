@@ -862,6 +862,45 @@ def test_ksec_table_deep_header_and_values_left_of_it() -> None:
     assert e21["category"] == "E" and e21["meta"]["confidence"] == "medium", "under the S header"
 
 
+def test_ksec_and_mapping_42_read_the_l_domain() -> None:
+    """MIG-3e-2: education books have a 5th ด้าน, วิทยาการการจัดการเรียนรู้ (L): its items
+    belong in the KSEC sheet, and an L2 column of 4.2 no longer inherits C2 (L2-1 → C2-1)."""
+    from ocl_api.extract.ksec import category_th, extract_ksec
+    from ocl_api.extract.mapping import extract_mapping
+    from ocl_api.extract.render import render_ksec
+
+    head = ["", "ด้านความรู้ (K)", "ด้านทักษะ (S)", "ด้านจริยธรรม (E)", "ด้านคุณลักษณะ (C)",
+            "ด้านวิทยาการการจัดการเรียนรู้ (L)"]  # fmt: skip
+    row = ["PLO2: จัดการเรียนรู้", "K2-1: วิเคราะห์", "", "", "C2-1: รับรู้",
+           "L2-1: มีความเชี่ยวชาญ\nL2-2: ออกแบบการเรียนรู้"]  # fmt: skip
+    doc = Document(
+        source_name="k.pdf",
+        source_type="pdf",
+        blocks=[H("หมวดที่ 3 ผลลัพธ์การเรียนรู้", 1, 24), Table(rows=[head, row], page=24)],
+    )
+    r = extract_ksec(doc)
+    (plo,) = r.data["plos"]
+    items = {it["code"]: it for it in plo["items"]}
+    assert list(items) == ["K2-1", "C2-1", "L2-1", "L2-2"]
+    assert items["L2-2"]["category"] == "L" and items["L2-2"]["meta"]["confidence"] == "high"
+    assert r.data["codes"] == ["K2-1", "C2-1", "L2-1", "L2-2"] and category_th("L").startswith(
+        "วิทยา"
+    )
+    assert "| L2-1 | วิทยาการการจัดการเรียนรู้ (L) |" in render_ksec(r.data)
+
+    t = Table(
+        rows=[
+            ["ชุดวิชา/รายวิชา", "ผลลัพธ์การเรียนรู้ของหลักสูตร", *[""] * 9],
+            ["", "PLO1", "", "", "", "", "PLO2", "", "", "", ""],
+            ["", "K1", "S1", "E1", "C1", "L1", "K2", "S2", "E2", "C2", "L2"],
+            ["คม485 การจัดการเรียนรู้เคมี", "", "", "", "", "", "1", "", "", "2", "1,2"],
+        ],
+        page=60,
+    )
+    (krow,) = extract_mapping(_map_doc(t)).data["ksec_rows"]
+    assert krow["by_column"] == {"K2": ["K2-1"], "C2": ["C2-2"], "L2": ["L2-1", "L2-2"]}
+
+
 def test_mapping_42_codes_and_checks() -> None:
     from ocl_api.extract.mapping import cell_codes, extract_mapping
 

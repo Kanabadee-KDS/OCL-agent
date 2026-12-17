@@ -295,7 +295,8 @@ def _plo_rows_from_ksec(res: PartResult) -> None:
     res.notes.append(f"course × PLO inferred from the 4.2 table for {len(rows)} courses")
 
 
-RE_KSEC_HEADER = re.compile(r"^\s*([KSEC])\s?(\d+)\*?\s*$")
+# L too (MIG-3e-2): without it an L1 header cell inherited C1 and its values became C codes
+RE_KSEC_HEADER = re.compile(r"^\s*([KSECL])\s?(\d+)\*?\s*$")
 RE_CELL_TOKEN = re.compile(r"\d+(?:\s?[-.]\s?\d+)*")
 
 
