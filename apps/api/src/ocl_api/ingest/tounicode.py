@@ -8,12 +8,16 @@ taken to its glyph id and the glyph is identified by its outline against a table
 from the full TH SarabunPSK / TH Sarabun New fonts (`tools/build_glyph_outlines.py`).
 Entries are added, in memory only (the file on disk is untouched), when:
 
-- a code has no entry and its glyph is known, or
+- a code has no entry and its glyph is known,
 - the known glyph is a Thai character (shifted forms count) and the entry is neither Thai
-  nor blank: an ASCII or Latin-1 letter standing in for a Thai mark.
+  nor blank: an ASCII or Latin-1 letter standing in for a Thai mark, or
+- the known glyph is the nikhahit and the entry is blank (MIG-3b-4).
 
-Existing Thai or blank entries are never touched: Word draws "ำ" as two glyphs and maps
-them to "ำ" and a space, which reads right and must stay "ำ". New entries are appended to
+Word draws "ำ" as a nikhahit glyph and a sara aa glyph and maps the nikhahit to a space. The
+sara aa glyph maps to "ำ" in some files (which read right) and to "า" in others (92 fonts in
+26 of the 60 books), which read "การท างาน". The nikhahit is drawn, never a space, so it
+becomes "ํ" and `glyphs.map_thai_pua` joins "ํ" + "า" / "ํ" + "ำ" into one "ำ" wherever the
+reader takes text. Other Thai or blank entries are never touched. New entries are appended to
 the font's own CMap, which keeps every entry this module cannot parse; the last mapping
 of a code wins. They carry the standard Thai character (shifted forms mapped as in
 `glyphs.THAI_PUA`). Fonts whose outlines are not in the table (BrowalliaNew in two books)
@@ -34,6 +38,7 @@ from ocl_api.ingest import ttf
 from ocl_api.ingest.glyphs import map_thai_pua
 
 OUTLINES_FILE = Path(__file__).with_name("glyph_outlines.json")
+NIKHAHIT = "\u0e4d"
 _SECTION = re.compile(r"begin(bfchar|bfrange)(.*?)end\1", re.S)
 _PAIR = re.compile(r"<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]*)>")
 _RANGE = re.compile(r"<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>")
@@ -160,7 +165,11 @@ def _repair_font(doc: pymupdf.Document, xref: int, table: dict[str, int]) -> int
             continue
         ch = map_thai_pua(chr(cp))
         current = have.get(code)
-        if current is None or (_is_thai(ch) and _stands_in(current)):
+        if (
+            current is None
+            or (_is_thai(ch) and _stands_in(current))
+            or (ch == NIKHAHIT and not current.strip())
+        ):
             fixes[code] = ch
     if not fixes:
         return 0

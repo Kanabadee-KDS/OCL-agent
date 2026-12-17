@@ -193,6 +193,32 @@ def test_thai_pua_table_maps_every_shifted_glyph_to_a_thai_mark() -> None:
     assert map_thai_pua(plain) == plain
 
 
+def test_map_thai_pua_joins_nikhahit_and_sara_aa_into_sara_am() -> None:
+    from ocl_api.ingest.glyphs import map_thai_pua
+
+    # MIG-3b-4: fonts draw "ำ" as nikhahit + sara aa; PDFs give back either glyph pair
+    assert map_thai_pua("การท\u0e4dางาน") == "การทำงาน"
+    assert map_thai_pua("ส\u0e4d\u0e33คัญ") == "สำคัญ"  # sara aa glyph mapped to "ำ"
+    assert map_thai_pua("น\u0e4d\u0e49า") == "น\u0e49\u0e33"  # tone after the nikhahit
+    assert map_thai_pua("น\u0e49\u0e4dา") == "น\u0e49\u0e33"  # tone before it
+    assert map_thai_pua("ท\uf711า") == "ทำ"  # shifted nikhahit
+    assert map_thai_pua("ทำ น้ำ") == "ทำ น้ำ"  # already right: unchanged
+    assert map_thai_pua("ส\u0e4dสกฤต") == "ส\u0e4dสกฤต"  # a nikhahit alone stays
+
+
+def test_lines_join_sara_am_split_across_spans(tmp_path: Path) -> None:
+    from ocl_api.ingest.pdf_reader import PdfReader
+
+    # Tesseract's text page can put the nikhahit and the sara aa in separate spans
+    class Page:
+        def get_text(self, kind, textpage=None):
+            spans = [{"text": t, "font": "GlyphLessFont", "flags": 0} for t in ("อ\u0e4d", "านาจ")]
+            return {"blocks": [{"type": 0, "lines": [{"bbox": (0, 0, 10, 10), "spans": spans}]}]}
+
+    reader = PdfReader(Path("x.pdf"), tmp_path, ocr=False)
+    assert [ln.text for ln in reader._lines(Page())] == ["อำนาจ"]
+
+
 def test_span_text_maps_shifted_thai_marks_and_still_maps_wingdings() -> None:
     from ocl_api.ingest.pdf_reader import _span_text
 

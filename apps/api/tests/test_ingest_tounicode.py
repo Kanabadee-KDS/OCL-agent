@@ -112,6 +112,23 @@ def test_repair_fills_missing_codes_and_replaces_stand_ins_but_keeps_thai(font_b
         assert doc[0].get_text().strip() == before
 
 
+def test_repair_gives_a_blank_nikhahit_back_and_the_reader_joins_sara_am(font_buf: bytes) -> None:
+    from ocl_api.ingest.glyphs import map_thai_pua
+
+    # MIG-3b-4: Word maps the nikhahit glyph of "ำ" to a space; "a" plays the nikhahit, "b"
+    # the sara aa. A blank entry on any other known glyph ("c") stays blank.
+    glyphs = ttf.glyphs(font_buf)
+    h = {ch: ttf.outline_hash(glyphs[_gid(font_buf, ch)]) for ch in "Tabc"}
+    data = _pdf_with_tounicode(font_buf, "Tabc", {"T": "ท", "a": " ", "b": "า", "c": " "})
+    table = {h["a"]: 0x0E4D, h["b"]: 0x0E32, h["c"]: 0x0E01, h["T"]: 0x0E17}
+
+    with pymupdf.open("pdf", data) as doc:
+        assert map_thai_pua(doc[0].get_text()).startswith("ท า")
+    with pymupdf.open("pdf", data) as doc:
+        assert repair_tounicode(doc, table) == 1
+        assert map_thai_pua(doc[0].get_text()).strip() == "ทำ"
+
+
 def test_bundled_outline_table_holds_standard_thai(tmp_path: Path) -> None:
     table = outline_table()
     thai = [cp for cp in table.values() if 0x0E00 <= cp <= 0x0E7F]

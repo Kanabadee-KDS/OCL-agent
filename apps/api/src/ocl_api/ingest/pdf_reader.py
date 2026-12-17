@@ -321,7 +321,7 @@ class PdfReader:
         except TyphoonError as e:
             self.notes.append(f"page {pno}: Typhoon OCR failed ({e}), used Tesseract")
             return []
-        blocks = markdown_blocks(md, pno, image_path)
+        blocks = markdown_blocks(map_thai_pua(md), pno, image_path)
         if not any(isinstance(b, Paragraph | Table) for b in blocks):
             self.notes.append(f"page {pno}: Typhoon OCR found no text, used Tesseract")
             return []
@@ -393,7 +393,9 @@ class PdfReader:
                 continue
             for line in block.get("lines", []):
                 spans = [s for s in line.get("spans", []) if s.get("text")]
-                txt = _WS.sub(" ", "".join(_span_text(s, self.unknown_symbols) for s in spans))
+                # joined again: OCR puts a nikhahit and its sara aa in separate spans
+                txt = "".join(_span_text(s, self.unknown_symbols) for s in spans)
+                txt = _WS.sub(" ", map_thai_pua(txt))
                 if not txt.strip():
                     continue
                 bold = all(_span_bold(s) for s in spans if s["text"].strip())

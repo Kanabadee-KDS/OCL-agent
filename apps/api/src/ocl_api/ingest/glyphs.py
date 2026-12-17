@@ -11,6 +11,8 @@ ingest report so they cannot disappear unnoticed.
 
 from __future__ import annotations
 
+import re
+
 WINGDINGS: dict[int, str] = {
     0x6C: "●",  # l  black circle (filled bullet in mapping tables)
     0x6D: "○",  # m  circle
@@ -129,8 +131,20 @@ THAI_PUA: dict[int, int] = {
     0xF71A: 0x0E3A,  # ฺ
 }
 _THAI_PUA_TRANS = {k: chr(v) for k, v in THAI_PUA.items()}
+# Fonts draw "ำ" as a nikhahit glyph and a sara aa glyph. Text read from them comes out as
+# "ํ" + "า" (or "ํ" + "ำ" where the PDF maps the sara aa glyph to "ำ"), with any tone mark
+# before or between: "นํ้า" / "น้ํา". Unicode keeps the tone first and one "ำ" (MIG-3b-4).
+_SARA_AM_SPLIT = re.compile("([่-๋]?)ํ([่-๋]?)[าำ]")
+
+
+def _sara_am(m: re.Match[str]) -> str:
+    return m.group(1) + m.group(2) + "ำ"
 
 
 def map_thai_pua(text: str) -> str:
-    """Replace shifted Thai private-use glyphs (U+F700..U+F71A) with the real Thai marks."""
-    return text.translate(_THAI_PUA_TRANS) if text else text
+    """Replace shifted Thai private-use glyphs (U+F700..U+F71A) with the real Thai marks and
+    join a nikhahit + sara aa pair into "ำ"."""
+    if not text:
+        return text
+    text = text.translate(_THAI_PUA_TRANS)
+    return _SARA_AM_SPLIT.sub(_sara_am, text) if "ํ" in text else text
