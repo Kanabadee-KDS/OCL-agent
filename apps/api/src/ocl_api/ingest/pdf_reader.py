@@ -182,6 +182,9 @@ class PdfReader:
         self.garbled_kept: list[int] = []  # ... but OCR off or found nothing: text layer kept
         self.ocr_pages: list[int] = []
         self._tessdata: str | None | bool = False  # False = not probed yet
+        # MIG-3f-3b-2: PyMuPDF's layout model segfaults on some pages (25530091102091 p.126);
+        # tools/geo_backfill.py retries such a book with {"use_layout": False}
+        self.find_tables_kwargs: dict = {}
 
     def read(self) -> Document:
         blocks: list[Block] = []
@@ -408,7 +411,7 @@ class PdfReader:
         out: list[tuple[pymupdf.Rect, Table]] = []
         words: list[tuple] | None = None
         try:
-            found = page.find_tables()
+            found = page.find_tables(**self.find_tables_kwargs)
         except Exception as e:  # pragma: no cover - defensive, PyMuPDF internals
             self.notes.append(f"page {pno}: find_tables failed: {e}")
             return out
