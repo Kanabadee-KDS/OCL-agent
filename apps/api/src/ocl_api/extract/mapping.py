@@ -114,6 +114,62 @@ def parse_mapping_table(t: Table) -> list[dict[str, Any]]:
     return rows
 
 
+def _header_end(t: Table, header_i: int) -> int:
+    """First row after the PLO header row that is not a header row (sub-PLO / K-S-E-C rows
+    have an empty first cell)."""
+    i = header_i + 1
+    while i < len(t.rows) and not (t.rows[i][0] or "").strip():
+        if any(RE_COURSE.match((c or "").strip()) for c in t.rows[i]):
+            break
+        i += 1
+    return i
+
+
+def _last_page(t: Table) -> int | None:
+    return None if t.page is None else t.page + max(t.merged_from, 1) - 1
+
+
+def with_carried_headers(candidates: list[Table]) -> list[Table]:
+    """A mapping table that runs onto the next page often has no header there; the page was
+    skipped and its courses lost (25480091109069 p.60 · 25690094023601 p.53 · MIG-3f-3).
+    A table without a PLO header row that directly follows a PLO-headed table (same or next
+    page, same column count, has course rows) gets that table's header rows put back."""
+    out: list[Table] = []
+    # header rows, n_cols, last page covered (ingest merges a table running over pages)
+    head: tuple[list[list[str]], int, int | None] | None = None
+    for t in candidates:
+        found = _plo_columns(t)
+        if found:
+            hrows = t.rows[: _header_end(t, found[0])]
+            head = (hrows, t.n_cols, _last_page(t))
+            out.append(t)
+            continue
+        has_courses = any(RE_COURSE.match((r[0] or "").strip()) for r in t.rows)
+        if (
+            head is not None
+            and has_courses
+            and t.n_cols == head[1]
+            and t.page is not None
+            and head[2] is not None
+            and 0 <= t.page - head[2] <= 1
+        ):
+            body = list(t.rows)
+            while (
+                body
+                and not RE_COURSE.match((body[0][0] or "").strip())
+                and ((body[0][0] or "").strip() == (head[0][0][0] or "").strip())
+            ):
+                body.pop(0)  # a repeated title row without the PLO row
+            out.append(
+                Table(rows=[*head[0], *body], page=t.page, merged_from=t.merged_from, ocr=t.ocr)
+            )
+            head = (head[0], head[1], _last_page(t))
+            continue
+        out.append(t)
+        head = None
+    return out
+
+
 def extract_mapping(doc: Document, gateway=None) -> PartResult:  # noqa: ARG001 - no LLM here
     res = PartResult(key="mapping", data={"plo_codes": [], "rows": [], "meta": {}})
     ch4 = chapter(doc, "4")
@@ -121,6 +177,7 @@ def extract_mapping(doc: Document, gateway=None) -> PartResult:  # noqa: ARG001 
         res.notes.append("chapter 4 not found")
         return res
     candidates = list(tables(subsection(ch4.blocks, "4"))) or list(tables(ch4.blocks))
+    candidates = with_carried_headers(candidates)
     # Books split the mapping into one table per group (PhD) or keep one big table
     # (bachelor). Take every PLO-headed table that actually carries marks; tables with
     # PLO columns but no marks are the KSEC-number layout of item 4.2 (R1).
@@ -400,6 +457,7 @@ def extract_ksec_mapping(doc: Document) -> dict[str, Any]:
     if ch4 is None:
         return {"ksec_columns": [], "ksec_rows": []}
     candidates = list(tables(subsection(ch4.blocks, "4"))) or list(tables(ch4.blocks))
+    candidates = with_carried_headers(candidates)
     rows: list[dict[str, Any]] = []
     columns: list[str] = []
     carry: dict[str, Any] | None = None

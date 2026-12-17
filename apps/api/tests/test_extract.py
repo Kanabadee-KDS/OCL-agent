@@ -1134,6 +1134,40 @@ def test_mapping_42_merged_cell_in_phantom_column_spans_both_headers() -> None:
     assert rows["ทพท612"] == {"K2": ["K2-1", "K2-2"], "S2": ["S2-1", "S2-2", "S2-3"]}
 
 
+def test_mapping_continuation_page_without_header_keeps_its_courses() -> None:
+    """MIG-3f-3a: the table runs on to the next page with no header there (25480091109069
+    p.60/p.62 · 25690094023601 p.53 after a table ingest merged over p.51–52). Its courses
+    were dropped; now the previous header is carried over. A table with another column count
+    or two pages away is not a continuation."""
+    from ocl_api.extract.mapping import extract_mapping
+
+    head41 = [["ชุดวิชา/รายวิชา", "ผลลัพธ์การเรียนรู้ของหลักสูตร", ""], ["", "PLO1", "PLO2"]]
+    p51 = Table(rows=[*head41, ["บทย101 การจัดการ", "●", ""]], page=51, merged_from=2)
+    p53 = Table(rows=[["บทย217 ท่องเที่ยว", "", "●"], ["บทย218 อนุรักษ์", "●", "●"]], page=53)
+    far = Table(rows=[["บทย301 ไกล", "●", "●"]], page=56)
+    head42 = [
+        ["ชุดวิชา/รายวิชา", "ผลลัพธ์การเรียนรู้ของหลักสูตร", "", "", "", "", "", "", ""],
+        ["", "PLO1", "", "", "", "PLO2", "", "", ""],
+        ["", "K1", "S1", "E1", "C1", "K2", "S2", "E2", "C2"],
+    ]
+    p61 = Table(rows=[*head42, ["บทย101 การจัดการ", "2,3", "", "", "", "", "", "", ""]], page=61)
+    p62 = Table(
+        rows=[
+            ["ชุดวิชา/รายวิชา", "", "", "", "", "", "", "", ""],
+            ["2.2 วิชาบังคับ", "", "", "", "", "", "", "", ""],
+            ["บทย102 อุตสาหกรรม", "", "2", "", "", "1", "1", "", ""],
+        ],
+        page=62,
+    )
+    r = extract_mapping(_map_doc(p51, p53, far, p61, p62))
+    plos = {x["course_code"]: x["plos"] for x in r.data["rows"]}
+    assert plos == {"บทย101": ["PLO1"], "บทย217": ["PLO2"], "บทย218": ["PLO1", "PLO2"]}
+    ksec = {x["course_code"]: x for x in r.data["ksec_rows"]}
+    assert ksec["บทย102"]["by_column"] == {"S1": ["S1-2"], "K2": ["K2-1"], "S2": ["S2-1"]}
+    assert ksec["บทย102"]["group"] == "2.2 วิชาบังคับ"
+    assert ksec["บทย102"]["meta"]["source"]["page"] == 62
+
+
 def test_approval_rows_blank_and_wrapped() -> None:
     from ocl_api.extract.approval import extract_approval, parse_date
     from ocl_api.extract.render import render_approval
