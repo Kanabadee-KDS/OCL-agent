@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from dataclasses import replace
 from typing import Any
 
 from ocl_api.extract.base import (
@@ -17,7 +18,10 @@ from ocl_api.fewshot import fewshot_kw
 from ocl_api.ingest.model import Document, Paragraph, Table
 
 RE_PLO = re.compile(r"^\s*(PLO\s?\d+)\s*[:：.)]?\s*(.+)$", re.I)
-RE_SUB = re.compile(r"^\s*(PLO\s?\d+\.\d+|Sub-?PLO\s?\d+(?:\.\d+)?)\s*[:：.)]?\s*(.+)$", re.I)
+# "Sub PLO 4.1" (with a space) is how 25500091109354 · 25620091100235/299 · 25680094001774
+# write it; only "Sub-PLO"/"SubPLO" matched, so their Sub-PLO never reached the PLO sheet
+# (MIG-3f-3c-9)
+RE_SUB = re.compile(r"^\s*(PLO\s?\d+\.\d+|Sub[-\s]?PLO\s?\d+(?:\.\d+)?)\s*[:：.)]?\s*(.+)$", re.I)
 
 SYSTEM = "คุณเป็นผู้ช่วยสกัดข้อมูลจากเล่มหลักสูตรของมหาวิทยาลัยไทย ตอบเป็น JSON เท่านั้น ห้ามแต่งข้อมูลที่ไม่มีในข้อความ"
 SCHEMA = {
@@ -76,7 +80,7 @@ def adds_clause(a: str, b: str) -> bool:
 
 # A line after "PLOn: …" that starts one of these is not the rest of the statement.
 RE_NOT_CONT = re.compile(
-    r"^\s*(PLO|Sub-?PLO|หมายเหตุ|โดยมี|วิชาเอก|[KSEC]\s?\d|\d+(\.\d+)*[.)]?\s|[-•●▪])", re.I
+    r"^\s*(PLO|Sub[-\s]?PLO|หมายเหตุ|โดยมี|วิชาเอก|[KSEC]\s?\d|\d+(\.\d+)*[.)]?\s|[-•●▪])", re.I
 )
 MAX_CONT_LINES = 3
 
@@ -109,6 +113,65 @@ def join_continuation(first: str, rest: list[str]) -> tuple[str, int]:
             text = f"{text} {line}"
         used += 1
     return text, used
+
+
+# "… ได้ PLO3: เสริมสร้าง…" / "… ได้ Sub PLO 3.1 วิเคราะห์…" / "… ได้ PLO7:" (its text in the
+# next paragraph) / "… ได้ หมายเหตุ: PLO1 เป็น…": a line joined onto the PLO line before it
+RE_JOINED = re.compile(
+    r"\s((?:Sub[-\s]?)?PLO\s?\d+(?:\.\d+)?)(\s*[:：])?(?=\s*[ก-๙]|\s*$)|\s?(หมายเหตุ)\s*[:：]", re.I
+)
+RE_LEAD = re.compile(r"^\s*(?:Sub[-\s]?)?PLO\s?\d+(?:\.\d+)?(\s*[:：])?", re.I)
+
+
+def _plo_number(code: str) -> tuple[int, int]:
+    n = re.findall(r"\d+", code)
+    return int(n[0]), int(n[1]) if len(n) > 1 else 0
+
+
+def split_merged(blocks: list[Any]) -> list[Any]:
+    """Ingest joins hand-indented PLO lines into one paragraph when the next line starts at
+    the indent of the wrap: 'PLO2: … PLO3: …' (25600091100221 p.28 lost PLO3, PLO5, PLO5.3,
+    PLO5.11 this way), 'PLO3: … Sub PLO 3.1 …', or a bare 'PLO1:' paragraph whose text
+    paragraph ends in the next code '… ได้ PLO2:'. The PLO before kept the next one's words
+    and the next one was read from the K/S/E/C table, if at all (MIG-3f-3c-9).
+    A paragraph is cut where the code that follows the last one read starts (PLO2 -> PLO3,
+    PLO5 -> PLO5.1, PLO5.2 -> PLO5.3), written like it, with or without ':' ('PLO1: …
+    สอดคล้องกับ PLO2 ของ…' stays one PLO); a 'หมายเหตุ:' after a PLO line starts its own."""
+    out: list[Any] = []
+    last: tuple[int, int] | None = None
+    colon = {False: False, True: False}  # written with ':' · keyed by "is a Sub-PLO"
+    for b in blocks:
+        if not isinstance(b, Paragraph):
+            out.append(b)
+            continue
+        lead = RE_LEAD.match(b.text)
+        if lead:
+            last = _plo_number(lead.group(0))
+            colon[bool(last[1])] = bool(lead.group(1))
+        if last is None:
+            out.append(b)
+            continue
+        start, parts = 0, []
+        for j in RE_JOINED.finditer(b.text):
+            if j.group(3):  # หมายเหตุ
+                parts.append(b.text[start : j.start()].strip())
+                start = j.start(3)
+                break
+            cur, has_colon = _plo_number(j.group(1)), bool(j.group(2))
+            first_sub = cur == (last[0], 1) and last[1] == 0
+            if cur not in ((last[0] + 1, 0), (last[0], last[1] + 1)):
+                continue
+            if not first_sub and has_colon != colon[bool(cur[1])]:
+                continue
+            parts.append(b.text[start : j.start()].strip())
+            start, last = j.start() + 1, cur
+            colon[bool(cur[1])] = has_colon
+        if not parts:
+            out.append(b)
+            continue
+        parts.append(b.text[start:].strip())
+        out += [replace(b, text=t) for t in parts if t]
+    return out
 
 
 def _plan_label(text: str) -> str | None:
@@ -146,6 +209,7 @@ def extract_plo(doc: Document, gateway=None) -> PartResult:
         return res
 
     plos: dict[tuple[str | None, str], dict[str, Any]] = {}
+    dropped: list[str] = []
     order: list[tuple[str | None, str]] = []
 
     def add(
@@ -161,9 +225,14 @@ def extract_plo(doc: Document, gateway=None) -> PartResult:
         code = _norm(code)
         text = text.strip(" :")
         if sub:
-            parent = code.split(".")[0].replace("SUB-", "").replace("SUBPLO", "PLO")
+            # 'Sub PLO 4.1' is PLO4.1, as Mapping and KSEC name it
+            code = re.sub(r"^SUB-?", "", code)
+            parent = code.split(".")[0]
             key = (plan, parent)
-            if key in plos and all(s["code"] != code for s in plos[key]["sub_plos"]):
+            if key not in plos:
+                dropped.append(code)
+                return
+            if all(s["code"] != code for s in plos[key]["sub_plos"]):
                 plos[key]["sub_plos"].append(
                     {"code": code, "text": text, "meta": meta(conf, page, snippet)}  # type: ignore[arg-type]
                 )
@@ -172,9 +241,16 @@ def extract_plo(doc: Document, gateway=None) -> PartResult:
         if key in plos:
             cur = plos[key]
             if same_wording(text, cur["text"]) and not adds_clause(text, cur["text"]):
-                # keep the longest text (tables sometimes truncate), never overwrite with shorter
-                if len(text) > len(cur["text"]):
+                # The list wording is the PLO statement: a table copy only finishes a list text
+                # cut short, never replaces it for a longer prefix ('สามารถปฏิบัติงาน ร่วมกับ…'
+                # over 'ปฏิบัติงานร่วมกับ…', once the joined list lines were split · MIG-3f-3c-9)
+                new, old = _squash(text), _squash(cur["text"])
+                from_table = cur["meta"].get("from") == "table"
+                if (from_table and not table) or (len(new) > len(old) and new.startswith(old)):
                     cur["text"] = text
+                    if from_table and not table:
+                        cur["meta"]["source"] = {"page": page, "snippet": snippet[:160]}
+                        cur["meta"]["from"] = "list"
                 return
             if table == (cur["meta"].get("from") == "table"):
                 # A later line of the same kind re-mentions the code ("หมายเหตุ: PLO6 เป็น...",
@@ -226,7 +302,7 @@ def extract_plo(doc: Document, gateway=None) -> PartResult:
 
     if not llm_only():
         plan: str | None = None
-        blocks = ch3.blocks
+        blocks = split_merged(ch3.blocks)
         skip = 0
         for i, b in enumerate(blocks):
             if skip:
@@ -299,6 +375,8 @@ def extract_plo(doc: Document, gateway=None) -> PartResult:
                     plan_,
                 )
 
+    if dropped:
+        res.notes.append("Sub-PLO ที่ไม่พบ PLO หลัก: " + ", ".join(dict.fromkeys(dropped)))
     res.data["plos"] = [plos[k] for k in order]
     res.data["plans"] = list(dict.fromkeys(k[0] for k in order if k[0]))
     res.data["count"] = len(order)

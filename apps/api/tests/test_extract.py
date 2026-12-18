@@ -109,6 +109,69 @@ def test_plo_regex_and_dedupe() -> None:
     assert plos[1]["sub_plos"][0]["code"] == "PLO2.1"
 
 
+def test_plo_sub_written_with_a_space_and_lines_joined_by_ingest() -> None:
+    """MIG-3f-3c-9: 'Sub PLO 4.1' (space, in a list or a table cell) was not a Sub-PLO, and was
+    glued onto the PLO text above it; 25600091100221's ingest joined 'PLO4: … PLO5: …' and
+    'PLO5.2 … PLO5.3 …' into one paragraph. Either way the PLO sheet lacked codes that Mapping
+    and KSEC use. A PLO cited inside a sentence is not split off."""
+    doc = Document(
+        source_name="s.pdf",
+        source_type="pdf",
+        blocks=[
+            H("หมวดที่ 3 ผลลัพธ์การเรียนรู้", 1, 20),
+            P("PLO1: ใช้ภาษาและเทคโนโลยีดิจิทัล สอดคล้องกับ PLO2 ของมหาวิทยาลัย", 20),
+            P("PLO2: พัฒนากรอบแนวคิดผู้ประกอบการ", 20),
+            P("Sub PLO2.1: อธิบายพื้นฐานผลิตภัณฑ์", 20),
+            P("Sub PLO 2.2 นำเสนอความสำคัญ", 20),
+            P("PLO3: ปฏิบัติงานร่วมกับชุมชนได้ PLO4: ทำงานเป็นทีมได้", 21),
+            P("PLO5: ผลลัพธ์ของวิชาเอก ดังนี้ ต่อยอด PLO7: ไม่ใช่ข้อถัดไป", 21),
+            P("PLO5.1 วิชาเอกปฐมวัย ; บูรณาการศาสตร์ได้ PLO5.2 วิชาเอกตลอดชีวิต ; สร้างระบบได้", 21),
+            P("PLO5.1-5.11 เป็นผลลัพธ์การเรียนรู้ของหลักสูตร ในหมวดวิชาเอก", 21),
+            Table(rows=[["PLO6: ถ่ายทอดความรู้", ""], ["Sub PLO 6.1: วิเคราะห์ข้อมูล", ""]], page=22),
+        ],
+    )
+    r = extract_plo(doc)
+    plos = {p["code"]: p for p in r.data["plos"]}
+    assert list(plos) == ["PLO1", "PLO2", "PLO3", "PLO4", "PLO5", "PLO6"]
+    assert plos["PLO1"]["text"].endswith("สอดคล้องกับ PLO2 ของมหาวิทยาลัย")
+    assert plos["PLO2"]["text"] == "พัฒนากรอบแนวคิดผู้ประกอบการ", "Sub PLO line is not a wrap"
+    assert [s["code"] for s in plos["PLO2"]["sub_plos"]] == ["PLO2.1", "PLO2.2"]
+    assert plos["PLO2"]["sub_plos"][1]["text"] == "นำเสนอความสำคัญ"
+    assert plos["PLO3"]["text"] == "ปฏิบัติงานร่วมกับชุมชนได้"
+    assert plos["PLO4"]["text"] == "ทำงานเป็นทีมได้"
+    assert plos["PLO5"]["text"] == "ผลลัพธ์ของวิชาเอก ดังนี้ ต่อยอด PLO7: ไม่ใช่ข้อถัดไป", "5 -> 7"
+    subs = {s["code"]: s["text"] for s in plos["PLO5"]["sub_plos"]}
+    assert subs == {"PLO5.1": "วิชาเอกปฐมวัย ; บูรณาการศาสตร์ได้", "PLO5.2": "วิชาเอกตลอดชีวิต ; สร้างระบบได้"}  # fmt: skip
+    assert [s["code"] for s in plos["PLO6"]["sub_plos"]] == ["PLO6.1"]
+    # a bare code with its text in the next paragraph, which ends in the next code; a Sub-PLO
+    # and a note joined on (25470091104081 · 25680094001774 · 25510091108027)
+    bare = Document(
+        source_name="s.pdf",
+        source_type="pdf",
+        blocks=[
+            H("หมวดที่ 3 ผลลัพธ์การเรียนรู้", 1, 20),
+            P("PLO1:", 20),
+            P("ใช้ภาษาและเทคโนโลยีได้ PLO2:", 20),
+            P("จัดการเรียนรู้ได้ Sub PLO 2.1 อธิบายพื้นฐาน", 20),
+            P("PLO3: พัฒนานวัตกรรมได้หมายเหตุ: PLO1 เป็นผลลัพธ์ของหมวดศึกษาทั่วไป", 20),
+            Table(
+                rows=[["PLO1: สามารถใช้ภาษา และเทคโนโลยีได้", ""], ["PLO3: พัฒนานวัตกรรมได้ดี", ""]],
+                page=21,
+            ),  # fmt: skip
+        ],
+    )
+    got = {p["code"]: p for p in extract_plo(bare).data["plos"]}
+    assert {c: p["text"] for c, p in got.items()} == {
+        "PLO1": "ใช้ภาษาและเทคโนโลยีได้",
+        "PLO2": "จัดการเรียนรู้ได้",
+        "PLO3": "พัฒนานวัตกรรมได้ดี",
+    }, "a table copy finishes a list text cut short, but no longer for an extra 'สามารถ'"
+    assert [(s["code"], s["text"]) for s in got["PLO2"]["sub_plos"]] == [("PLO2.1", "อธิบายพื้นฐาน")]
+    lone = Document(source_name="s.pdf", source_type="pdf",
+                    blocks=[H("หมวดที่ 3 ผลลัพธ์", 1, 20), P("PLO1: ก", 20), P("PLO7.1 ข", 20)])  # fmt: skip
+    assert "Sub-PLO ที่ไม่พบ PLO หลัก: PLO7.1" in extract_plo(lone).notes
+
+
 def test_parse_courses_header_en_description_prereq() -> None:
     doc = sample_doc()
     ch4 = chapter(doc, "4")
@@ -1224,6 +1287,13 @@ def test_mapping_major_tables_with_their_own_sub_plo() -> None:
         "กปถ111": ["PLO2"],
     }
     assert r.data["plo_codes"] == ["PLO1", "PLO2", "PLO5.1", "PLO5.2", "PLO5.3"]
+    # MIG-3f-3c-9: the PLO sheet now holds PLO5 (over PLO5.1 …); its Sub-PLO columns count
+    plo = {"plos": [{"code": c} for c in ("PLO1", "PLO2", "PLO5")]}
+    checks = {c.key: c for c in run_checks({"mapping": r.data, "plo": plo, "courses": {}})}
+    assert checks["mapping_has_all_plos"].status == "pass"
+    plo["plos"].append({"code": "PLO6"})
+    checks = {c.key: c for c in run_checks({"mapping": r.data, "plo": plo, "courses": {}})}
+    assert checks["mapping_has_all_plos"].message.endswith(": PLO6")
 
 
 def test_mapping_plo_rows_inferred_from_42_when_no_41_table() -> None:

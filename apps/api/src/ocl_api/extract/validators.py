@@ -680,7 +680,9 @@ def run_checks(parts: dict[str, dict[str, Any]]) -> list[Check]:
             )
         )
         declared = [p.get("code") for p in (plo.get("plos") or [])]
-        absent = [p for p in declared if p and p not in plo_codes]
+        # a PLO split into Sub-PLO columns (PLO5.1 … PLO5.11) has no column of its own
+        with_column = set(plo_codes) | {p.split(".")[0] for p in plo_codes}
+        absent = [p for p in declared if p and p not in with_column]
         if declared:
             checks.append(
                 Check(
