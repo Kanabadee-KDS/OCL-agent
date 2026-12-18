@@ -11,6 +11,7 @@ Deterministic: no LLM.
 from __future__ import annotations
 
 import re
+from collections import Counter
 from typing import Any
 
 from ocl_api.extract.base import PartResult, chapter, meta
@@ -28,6 +29,8 @@ RE_CODE = re.compile(r"(?<![A-Za-z])([KSECL])\s?(\d+(?:\s?[-.]\s?\d+)+)\s*[:：]
 # when a code opens it ('(S15.1,' wrapping to the next line): education books leave
 # '(ต่อตนเอง … และต่อสังคม' open right before the item 'E3-1 เคารพความแตกต่าง'
 RE_PAREN = re.compile(r"\([^()]*\)|\(\s*(?=[KSECL]\s?\d)[^()]*$")
+# '18' · '- 18 -' · 'หน้า 20' · 'หน้า | 19' · ''
+RE_PAGE_NO = re.compile(r"[\s\-–—|]*(?:หน้า|page)?[\s\-–—|]*(?:\d{1,3})?[\s\-–—|]*", re.I)
 RE_SUBTYPE = re.compile(r"^\s*(?:ทักษะ|คุณลักษณะ)?\s*(ทั่วไป|ลักษณะเฉพาะ|เฉพาะ)\s*$")
 RE_PLAN = re.compile(r"(แผน\s*\d+(?:\.\d+)?(?:\s*แบบ\S+)?)")
 
@@ -128,17 +131,39 @@ def _nearest(cols: dict[int, str], j: int) -> str:
     return cols[min(cols, key=lambda c: (abs(c - j), -c))]
 
 
-def parse_ksec_table(t: Table, plan: str | None) -> list[dict[str, Any]]:
+def parse_ksec_table(
+    t: Table,
+    plan: str | None,
+    carry: dict[str, Any] | None = None,
+    cols: dict[int, str] | None = None,
+) -> list[dict[str, Any]]:
     """PLO rows of one ด้าน table. Every cell right of the PLO label is read, not only the
     header columns: PDF tables put the values in a ghost column next to the header
     (25540091103396 'K1-1' in column 3 under 'ด้านความรู้ (K)' in column 4 · MIG-3e-1). Each
-    item takes its ด้าน from its own code; the nearest header only marks a mismatch."""
+    item takes its ด้าน from its own code; the nearest header only marks a mismatch.
+
+    `carry` is the last PLO of the table on the page before: rows above this table's first PLO
+    label continue it (25510091108027 'K2-6 … K2-9' at the top of page 22), and a table with no
+    ด้าน header at all (25520091104024 pages 22–26) is read with the previous table's `cols`
+    (MIG-3e-4). extract_ksec merges the continued entry by (plan, PLO)."""
     found = _category_columns(t)
-    if not found:
+    if found:
+        header_i, cols = found
+    elif carry is not None and cols:
+        header_i = -1
+    else:
         return []
-    header_i, cols = found
     plos: list[dict[str, Any]] = []
-    group: str | None = None
+    group: str | None = carry.get("group") if carry else None
+    if carry is not None:
+        plos.append(
+            {
+                **{k: carry[k] for k in ("code", "group", "meta")},
+                "plan": plan,
+                "text": "",
+                "items": [],
+            }
+        )
     for row in t.rows[header_i + 1 :]:
         first = (row[0] or "").strip()
         if _category_columns(Table(rows=[row], page=t.page)):
@@ -162,13 +187,15 @@ def parse_ksec_table(t: Table, plan: str | None) -> list[dict[str, Any]]:
                 }
             )
         elif first and not has_items:
-            group = first  # e.g. "เอกการจัดการภูมิสังคม"
+            group = first  # e.g. "เอกการจัดการภูมิสังคม", also at the top of a page
             continue
         elif not plos:
             continue
         for j in range(label_j + 1, len(row)):
             if (row[j] or "").strip():
                 plos[-1]["items"].extend(parse_cell(row[j], _nearest(cols, j), t.page))
+    if carry is not None and not plos[0]["items"]:
+        plos.pop(0)  # nothing continued: no extra entry to merge
     return plos
 
 
@@ -179,9 +206,38 @@ def extract_ksec(doc: Document, gateway=None) -> PartResult:  # noqa: ARG001 - n
         res.notes.append("chapter 3 not found")
         return res
     plos: list[dict[str, Any]] = []
+
+    # a table continues the previous ด้าน table when only page furniture lies between them:
+    # page numbers and the running header that repeats on every page (25510091108027)
+    def furniture_key(text: str) -> str:  # '... (หลักสูตรปรับปรุง พ.ศ. 2566) หน้าที่ 20'
+        return re.sub(r"\d+", "#", text.strip())
+
+    seen = Counter(furniture_key(b.text) for b in ch3.blocks if isinstance(b, Paragraph))
+    prev: tuple[dict[str, Any] | None, str | None, dict[int, str]] | None = None
     for i, b in enumerate(ch3.blocks):
-        if isinstance(b, Table) and _category_columns(b):
-            plos.extend(parse_ksec_table(b, _plan_before(ch3.blocks, i)))
+        if not isinstance(b, Table):
+            furniture = isinstance(b, Paragraph) and (
+                RE_PAGE_NO.fullmatch(b.text) or seen[furniture_key(b.text)] >= 2
+            )
+            if not furniture:
+                prev = None
+            continue
+        found = _category_columns(b)
+        has_codes = any(RE_CODE.search(c or "") for r in b.rows for c in r[1:])
+        if found:
+            plan = _plan_before(ch3.blocks, i) or (prev[1] if prev else None)
+            if prev is not None and plan != prev[1]:
+                prev = None  # a new แผน never continues the last PLO of the one before
+            got = parse_ksec_table(b, plan, prev[0] if prev else None)
+            cols = found[1]
+        elif prev is not None and has_codes:
+            plan, cols = prev[1], prev[2]
+            got = parse_ksec_table(b, plan, prev[0], cols)
+        else:
+            prev = None
+            continue
+        plos.extend(got)
+        prev = (got[-1] if got else (prev[0] if prev else None), plan, cols)
     if not plos:
         res.notes.append("no PLO × (K/S/E/C) table found in chapter 3")
         return res

@@ -893,6 +893,53 @@ def test_ksec_sub_plos_and_cited_codes() -> None:
     assert [it["code"] for it in plos["PLO4.2"]["items"]] == ["K4-2-1", "E2-1", "E3-1"], "open '('"
 
 
+def test_ksec_rows_continue_across_pages() -> None:
+    """MIG-3e-4: a page's table starts with the rest of the last PLO of the page before
+    (25510091108027 'K2-6 … K2-9'), or has no ด้าน header at all (25520091104024 pages
+    22–26); only a page number lies between. A heading in between ends the chain."""
+    from ocl_api.extract.ksec import extract_ksec
+
+    head = ["ผลลัพธ์การเรียนรู้", "ด้านความรู้ (K)", "ด้านทักษะ (S)", "ด้านจริยธรรม (E)", "ด้านคุณลักษณะ (C)"]
+    blocks = [
+        H("หมวดที่ 3 ผลลัพธ์การเรียนรู้", 1, 21),
+        P("1.1 แผน 1 แบบวิชาการ", 21),
+        Table(rows=[head, ["PLO1: ใช้ภาษา", "K1-1: จดจำ", "S1-1: ดิจิทัล", "", ""]], page=21),
+        P("หลักสูตรการศึกษาบัณฑิต สาขาวิชาศิลปศึกษา หน้าที่ 18", 21),
+        P("18", 21),
+        Table(rows=[head, ["ในฐานะพลเมือง", "K1-2: ใช้ภาษาไทย", "", "E1-1: รับผิดชอบ", ""],
+                    ["PLO2: จัดการเรียนรู้", "K2-1 วิเคราะห์", "", "", ""]], page=22),
+        P("หลักสูตรการศึกษาบัณฑิต สาขาวิชาศิลปศึกษา หน้าที่ 19", 22),
+        P("หน้า | 19", 22),
+        Table(rows=[["", "K2-2 ออกแบบ", "S2-1 นำเสนอ", "", "C2-1 ใฝ่รู้"],
+                    ["วิชาเอกภาษาไทย", "", "", "", ""],
+                    ["PLO3: เสริมสร้าง", "K3-1 สังเกต", "", "", ""]], page=23),
+        H("2. กลยุทธ์การสอน", 2, 24),
+        Table(rows=[["", "K9-9 ไม่ใช่ของ PLO3", "", "", ""]], page=24),
+    ]  # fmt: skip
+    doc = Document(source_name="k.pdf", source_type="pdf", blocks=blocks)
+    r = extract_ksec(doc)
+    plos = {p["code"]: p for p in r.data["plos"]}
+    assert list(plos) == ["PLO1", "PLO2", "PLO3"]
+    assert [it["code"] for it in plos["PLO1"]["items"]] == ["K1-1", "S1-1", "K1-2", "E1-1"]
+    assert [it["code"] for it in plos["PLO2"]["items"]] == ["K2-1", "K2-2", "S2-1", "C2-1"]
+    assert [it["code"] for it in plos["PLO3"]["items"]] == ["K3-1"], "the heading ends the chain"
+    assert {p["plan"] for p in plos.values()} == {"แผน 1 แบบวิชาการ"}
+    assert [p["group"] for p in plos.values()] == [None, None, "วิชาเอกภาษาไทย"]
+
+    # 'แผน 1 …' and 'แผน 2 …' look alike once digits are masked: a new แผน still ends the chain
+    plan2 = [
+        H("หมวดที่ 3 ผลลัพธ์การเรียนรู้", 1, 21),
+        P("1.1 แผน 1 แบบวิชาการ", 21),
+        Table(rows=[head, ["PLO1: ใช้ภาษา", "K1-1: จดจำ", "", "", ""]], page=21),
+        P("1.2 แผน 2 แบบวิชาการ", 22),
+        Table(rows=[head, ["", "K9-1: ไม่ใช่ของ PLO1", "", "", ""],
+                    ["PLO1: ใช้ภาษา", "K1-2: ใช้", "", "", ""]], page=22),
+    ]  # fmt: skip
+    r2 = extract_ksec(Document(source_name="k.pdf", source_type="pdf", blocks=plan2))
+    got = {(p["plan"], i["code"]) for p in r2.data["plos"] for i in p["items"]}
+    assert got == {("แผน 1 แบบวิชาการ", "K1-1"), ("แผน 2 แบบวิชาการ", "K1-2")}
+
+
 def test_ksec_and_mapping_42_read_the_l_domain() -> None:
     """MIG-3e-2: education books have a 5th ด้าน, วิทยาการการจัดการเรียนรู้ (L): its items
     belong in the KSEC sheet, and an L2 column of 4.2 no longer inherits C2 (L2-1 → C2-1)."""
