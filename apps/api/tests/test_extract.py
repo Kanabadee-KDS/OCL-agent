@@ -1404,6 +1404,34 @@ def test_mapping_merged_header_cell_naming_several_plos() -> None:
     assert _plo_columns(two) == (0, {1: "PLO1", 2: "PLO2"})
 
 
+def test_mapping_merged_plo_header_read_by_mark_positions() -> None:
+    """MIG-3f-3c-7f: 25540091103407 p.60 has 'PLO1 … PLO6' in one cell over 9 blank cells and
+    marks in 4 of them, so the width rule cannot spread it and the page was never read. The
+    mark columns are named by where their marks sit under the PLO words; PLO5-6, with no mark,
+    take the 2 columns left after. Mark positions that do not pair with the mark columns one to
+    one leave the page unread."""
+    from ocl_api.extract.mapping import _plo_columns, extract_mapping
+
+    head = ["", "", "", "", "", "", "", "PLO1 PLO2 PLO3 PLO4 PLO5 PLO6", "", ""]
+    rows = [
+        ["ชุดวิชา/รายวิชา", "", "", "", "ผลลัพธ์", "", "", "", "", ""],
+        head,
+        ["ศษ111 ปรัชญา", "", "", "", "●", "●", "", "●", "", ""],
+        ["ศษ113 พื้นฐาน", "", "", "", "●", "●", "●", "", "", ""],
+    ]
+    plo_words = [[60, 355 + 28 * i, 374 + 28 * i, 141, f"PLO{i + 1}"] for i in range(6)]
+    marks = [[60, x, x + 6, y, "●"] for y, xs in ((190, (361, 389, 445)), (210, (361, 389, 417))) for x in xs]  # fmt: skip
+    t = Table(rows=rows, page=60, geo={"rows": [], "words": plo_words + marks})
+    assert _plo_columns(t) == (
+        1,
+        {4: "PLO1", 5: "PLO2", 6: "PLO3", 7: "PLO4", 8: "PLO5", 9: "PLO6"},
+    )
+    got = {r["course_code"]: r["plos"] for r in extract_mapping(_map_doc(t)).data["rows"]}
+    assert got == {"ศษ111": ["PLO1", "PLO2", "PLO4"], "ศษ113": ["PLO1", "PLO2", "PLO3"]}
+    off = [[60, 600, 606, 190, "●"], *plo_words]
+    assert _plo_columns(Table(rows=rows, page=60, geo={"rows": [], "words": off + marks})) is None
+
+
 def test_mapping_course_code_with_a_space_inside_the_number() -> None:
     """MIG-3f-3c-7b: 25520091104024 p.59 prints 'ศษ12 2ภาษาอังกฤษ…'; the row was not a course."""
     from ocl_api.extract.mapping import extract_mapping

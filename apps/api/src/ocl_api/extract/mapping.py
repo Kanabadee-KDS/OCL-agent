@@ -51,6 +51,8 @@ def _plo_columns(t: Table, ksec: bool = False) -> tuple[int, dict[int, str]] | N
         }
         if not ksec:
             cols |= _merged_plo_cells(row, cols)
+            if len(cols) < 2 and any(RE_PLO_RUN.match(c or "") for c in row):
+                cols |= _geo_plo_cells(t, i, cols)
         if len(cols) >= 2:
             return i, cols
         if ksec and len(cols) == 1:
@@ -79,6 +81,51 @@ def _merged_plo_cells(row: list[str], cols: dict[int, str]) -> dict[int, str]:
         span = list(range(lo, hi + 1))
         if len(span) == len(names):
             out |= dict(zip(span, names, strict=True))
+    return out
+
+
+def _geo_plo_cells(t: Table, header_i: int, cols: dict[int, str]) -> dict[int, str]:
+    """Name the mark columns by where their marks sit under the PLO words of a merged header
+    cell, when the blank run around it is not as wide as its names: 25540091103407 p.60 has
+    'PLO1 … PLO6' in one cell over 9 blank cells and its marks in 4 of them (MIG-3f-3c-7f).
+    Each mark column must take one x position and each position fall on a PLO word; PLOs
+    with no mark on the page take the columns left right of the marks when they fit."""
+    words = [w for w in (t.geo or {}).get("words") or [] if w[0] == t.page]
+    heads = [w for w in words if RE_PLO_COL.match(w[4])]
+    mark_x = sorted({round(w[1]) for w in words if _is_mark(w[4])})
+    body = t.rows[header_i + 1 :]
+    mark_cols = sorted(
+        {j for r in body for j, c in enumerate(r) if j > 0 and _is_mark(c)} - set(cols)
+    )
+    clusters: list[list[int]] = []
+    for x in mark_x:
+        if clusters and x - clusters[-1][-1] <= 4:
+            clusters[-1].append(x)
+        else:
+            clusters.append([x])
+    if not heads or not mark_cols or len(clusters) != len(mark_cols):
+        return {}
+    out: dict[int, str] = {}
+    for j, cl in zip(mark_cols, clusters, strict=True):
+        cx = sum(cl) / len(cl)
+        hit = [w for w in heads if w[1] - 3 <= cx <= w[2] + 3]
+        if len(hit) != 1:
+            return {}
+        out[j] = f"PLO{RE_PLO_COL.match(hit[0][4]).group(1)}"
+    if len(set(out.values())) != len(out):
+        return {}
+    # PLOs right of the last mark column with no mark on this page (PLO5, PLO6) take the as
+    # many columns left after it, so the page joins the 4.1 map under its whole PLO set
+    last = max(out)
+    rest = [
+        f"PLO{RE_PLO_COL.match(w[4]).group(1)}"
+        for w in sorted(heads, key=lambda w: w[1])
+        if w[1]
+        > max(w2[2] for w2 in heads if f"PLO{RE_PLO_COL.match(w2[4]).group(1)}" == out[last])
+    ]
+    free = [k for k in range(last + 1, len(t.rows[header_i])) if k not in cols]
+    if rest and len(free) == len(rest):
+        out |= dict(zip(free, rest, strict=True))
     return out
 
 
