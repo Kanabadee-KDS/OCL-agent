@@ -598,6 +598,38 @@ def _header_number_row(vals: list[list], heads: list[tuple[float, str, str]], ga
     return True
 
 
+MAX_ITEM = 20  # highest KSEC item number in the 60 migration books' KSEC lists
+RE_PLAIN_ITEMS = re.compile(r"[\d,\s]+")  # '1,1' — no '1.2' / '1-2' codes, whose parts repeat
+
+
+def join_cell_words(words: list[list]) -> str:
+    """The text of one 4.2 cell from its words in reading order. A narrow column wraps a
+    number over two lines ('1,1' / '0' is 1,10 · '5' / '1' / '0' is 5,10: 25520091104294
+    p.90 · 25510091108027 p.80); most line breaks still part items ('2.1' / '2.2', '1' /
+    '2': 574 of 583 such breaks in the 60 books). Two lines are glued only when that is the
+    sole reading: the lower one starts with 0 (no item 0), or the upper one ends with a
+    number the cell already has in a cell of bare numbers ('1,1' / '1' is 1,11, while
+    '1-1' / '1-2' is two codes), and the glued number is an item
+    number at all (<= MAX_ITEM) · MIG-3f-3c-8."""
+    out = ""
+    for k, w in enumerate(words):
+        text = w[4]
+        if k:
+            prev = words[k - 1]
+            glue = False
+            if w[3] - prev[3] > 3 and prev[4][-1:].isdigit() and text[:1].isdigit():
+                tail = re.findall(r"\d+$", out)[0]
+                before = re.findall(r"\d+", out[: len(out) - len(tail)])
+                lead = re.findall(r"^\d+", text)[0]
+                plain = RE_PLAIN_ITEMS.fullmatch(out) and RE_PLAIN_ITEMS.fullmatch(text)
+                glue = int(tail + lead) <= MAX_ITEM and (
+                    text.startswith("0") or bool(plain and tail in before)
+                )
+            out += "" if glue else " "
+        out += text
+    return out
+
+
 RE_GROUP_WORD = re.compile(r"^(ชุดวิชา|หมวด|กลุ่ม|วิชา)")
 
 
@@ -628,6 +660,7 @@ def _parse_ksec_geo(
     cur = carry
     runs_on = False  # the row above is the current course or its run-on
     words = t.geo["words"]
+    taken: set[int] = set()
     for i in range(header_i + 1, len(t.rows)):
         row, band = t.rows[i], t.geo["rows"][i]
         if i < hdr_end and any(
@@ -639,7 +672,10 @@ def _parse_ksec_geo(
         vals = [
             w
             for w in words
-            if _in_band(w, band) and RE_GEO_VALUE.match(w[4]) and lo <= (w[1] + w[2]) / 2 <= hi
+            if _in_band(w, band)
+            and RE_GEO_VALUE.match(w[4])
+            and lo <= (w[1] + w[2]) / 2 <= hi
+            and id(w) not in taken
         ]
         if i < hdr_end and _header_number_row(vals, heads, gap):
             continue
@@ -669,15 +705,19 @@ def _parse_ksec_geo(
             continue
         if cur is None:
             continue
+        # a word on the line between two bands is read by the first row only (25520091104294
+        # p.96 พล122: the '0' of K2 '1,1 / 0' gave the run-on row below a K2-0 of its own)
+        taken.update(id(w) for w in vals)
         runs_on = True
-        cells: dict[tuple[str, str], list[str]] = {}
+        cells: dict[tuple[str, str], list[list]] = {}
         for w in sorted(vals, key=lambda w: (w[3], w[1])):
             _, letter, n = min(heads, key=lambda h: abs(h[0] - (w[1] + w[2]) / 2))
-            cells.setdefault((letter, n), []).append(w[4])
+            cells.setdefault((letter, n), []).append(w)
         for (letter, n), parts in cells.items():
+            text = join_cell_words(parts)
             lst = cur["by_column"].setdefault(f"{letter}{n}", [])
-            lst.extend(c for c in cell_codes(" ".join(parts), letter, n) if c not in lst)
-            _note_dashes(cur, f"{letter}{n}", " ".join(parts))
+            lst.extend(c for c in cell_codes(text, letter, n) if c not in lst)
+            _note_dashes(cur, f"{letter}{n}", text)
     return rows
 
 

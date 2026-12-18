@@ -2006,6 +2006,34 @@ def test_mapping_42_title_row_header_and_wrapped_name() -> None:
     assert got["อบส102"]["course_name"] == "ประวัติศาสตร์ศิลปะและการออกแบบ"
 
 
+def test_mapping_42_number_wrapped_in_narrow_column() -> None:
+    """MIG-3f-3c-8: a narrow column wraps '10' as '1' over '0' (25510091108027 p.80
+    '5 / 1 / 0' = 5, 10 · 25520091104294 p.90 '1,1 / 0' = 1, 10) or '11' as '1,1' over '1'.
+    Most line breaks part items ('1' over '2' = 1, 2), so lines are glued only when the
+    lower one starts with 0 or the upper one ends with a number already in the cell. A word
+    on the line between two bands counts for the first row only (25520091104294 p.96)."""
+    from ocl_api.extract.mapping import extract_mapping
+
+    rows = [["วิชา", "PLO1", "", "PLO2", ""], ["", "K1", "S1", "K2", "S2"], ["สขก101 กายวิภาค", "", "", "", ""], ["", "", "", "", ""]]  # fmt: skip
+    # the run-on row's band starts on the last line: its '0' is read once, by the course row
+    bands = [[90, 10, 20], [90, 20, 30], [90, 30, 61], [90, 61, 80]]
+    words = [
+        *_geo_words(90, 15, (110, "PLO1"), (150, "PLO2")),
+        *_geo_words(90, 25, (100, "K1"), (120, "S1"), (140, "K2"), (160, "S2")),
+        *_geo_words(90, 35, (100, "1,1"), (120, "5"), (140, "1"), (160, "1,1")),
+        *_geo_words(90, 48, (100, "0"), (120, "1"), (140, "2"), (160, "1")),
+        *_geo_words(90, 61, (120, "0")),
+    ]
+    t = Table(rows=rows, page=90, geo={"rows": bands, "words": words})
+    (row,) = extract_mapping(_map_doc(t)).data["ksec_rows"]
+    assert row["by_column"] == {
+        "K1": ["K1-1", "K1-10"],
+        "S1": ["S1-5", "S1-10"],
+        "K2": ["K2-1", "K2-2"],
+        "S2": ["S2-1", "S2-11"],
+    }
+
+
 def _dash_rows(*cells: tuple[str, str]) -> dict:
     """ksec mapping data with one course whose cells under key hold value ('K3', '8-10')."""
     from ocl_api.extract.mapping import _note_dashes, cell_codes
