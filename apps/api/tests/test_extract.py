@@ -862,6 +862,37 @@ def test_ksec_table_deep_header_and_values_left_of_it() -> None:
     assert e21["category"] == "E" and e21["meta"]["confidence"] == "medium", "under the S header"
 
 
+def test_ksec_sub_plos_and_cited_codes() -> None:
+    """MIG-3e-3 (25500091109354): a parent PLO sits in column 2 over 'Sub PLO 4.1' rows, and
+    items cite another standard in brackets ('(K8.1, K22.1)'): those are not items."""
+    from ocl_api.extract.ksec import extract_ksec
+
+    rows = [
+        ["ผลลัพธ์การเรียนรู้ของหลักสูตร", "", "ด้านความรู้ (K)", "ด้านทักษะ (S)", "ด้านจริยธรรม (E)"],
+        ["", "PLO4: อภิปรายภาพรวมของธุรกิจ", "", "", ""],
+        ["Sub PLO 4.1: เข้าใจหลักการออกแบบ", "", "K4.1-1 ออกแบบเครื่องประดับ (K8.1, K22.1)",
+         "S4.1-1 ทักษะการวาดแบบ (S15.1,\n15.2)", "E4.1-1 จริยธรรมการออกแบบ (E3.1) E4.1-2 ซื่อสัตย์"],
+        ["Sub-PLO4.2 อธิบายกระบวนการผลิต", "", "K4.2-1 เข้าใจเทคโนโลยี (K", "",
+         "E2-1 ปฏิบัติตน (ต่อตนเอง และต่อสังคม E3-1 เคารพความแตกต่าง"],
+    ]  # fmt: skip
+    doc = Document(
+        source_name="k.pdf",
+        source_type="pdf",
+        blocks=[H("หมวดที่ 3 ผลลัพธ์การเรียนรู้", 1, 26), Table(rows=rows, page=26)],
+    )
+    plos = {p["code"]: p for p in extract_ksec(doc).data["plos"]}
+    assert list(plos) == ["PLO4", "PLO4.1", "PLO4.2"] and plos["PLO4"]["items"] == []
+    assert plos["PLO4"]["text"] == "อภิปรายภาพรวมของธุรกิจ"
+    items = {it["code"]: it["text"] for it in plos["PLO4.1"]["items"]}
+    assert items == {
+        "K4-1-1": "ออกแบบเครื่องประดับ (K8.1, K22.1)",
+        "S4-1-1": "ทักษะการวาดแบบ (S15.1, 15.2)",
+        "E4-1-1": "จริยธรรมการออกแบบ (E3.1)",
+        "E4-1-2": "ซื่อสัตย์",
+    }
+    assert [it["code"] for it in plos["PLO4.2"]["items"]] == ["K4-2-1", "E2-1", "E3-1"], "open '('"
+
+
 def test_ksec_and_mapping_42_read_the_l_domain() -> None:
     """MIG-3e-2: education books have a 5th ด้าน, วิทยาการการจัดการเรียนรู้ (L): its items
     belong in the KSEC sheet, and an L2 column of 4.2 no longer inherits C2 (L2-1 → C2-1)."""

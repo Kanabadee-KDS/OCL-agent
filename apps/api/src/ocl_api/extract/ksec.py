@@ -18,8 +18,16 @@ from ocl_api.ingest.model import Block, Document, Paragraph, Table
 
 # L = ด้านวิทยาการการจัดการเรียนรู้, the 5th ด้าน of education books (16 of 60 migration books)
 RE_CAT_HEADER = re.compile(r"\(\s*([KSECL])\s*\)")
-RE_PLO_CELL = re.compile(r"^\s*(PLO\s?\d+(?:\.\d+)?)\s*[:：.)]?\s*(.*)$", re.I | re.S)
+# "Sub PLO 4.2" / "Sub-PLO2.1" is PLO4.2 / PLO2.1 (25500091109354 · MIG-3e-3)
+RE_PLO_CELL = re.compile(
+    r"^\s*(?:Sub\s?-?\s?)?(PLO\s?\d+(?:\.\d+)?)\s*[:：.)]?\s*(.*)$", re.I | re.S
+)
 RE_CODE = re.compile(r"(?<![A-Za-z])([KSECL])\s?(\d+(?:\s?[-.]\s?\d+)+)\s*[:：]?\s*")
+# a code inside (...) cites another standard, not an item: 'S3-1 ทักษะ (S15.1, 15.2)' in
+# 25500091109354 numbers up to K38 in a 7-PLO book (MIG-3e-3). An unclosed bracket counts only
+# when a code opens it ('(S15.1,' wrapping to the next line): education books leave
+# '(ต่อตนเอง … และต่อสังคม' open right before the item 'E3-1 เคารพความแตกต่าง'
+RE_PAREN = re.compile(r"\([^()]*\)|\(\s*(?=[KSECL]\s?\d)[^()]*$")
 RE_SUBTYPE = re.compile(r"^\s*(?:ทักษะ|คุณลักษณะ)?\s*(ทั่วไป|ลักษณะเฉพาะ|เฉพาะ)\s*$")
 RE_PLAN = re.compile(r"(แผน\s*\d+(?:\.\d+)?(?:\s*แบบ\S+)?)")
 
@@ -79,7 +87,8 @@ def parse_cell(cell: str, category: str, page: int | None) -> list[dict[str, Any
         if m:
             subtype = "ลักษณะเฉพาะ" if "เฉพาะ" in m.group(1) else "ทั่วไป"
             continue
-        hits = list(RE_CODE.finditer(line))
+        refs = [g.span() for g in RE_PAREN.finditer(line) if RE_CODE.search(g.group(0))]
+        hits = [h for h in RE_CODE.finditer(line) if not any(a < h.start() < b for a, b in refs)]
         if not hits:
             if items:  # wrapped continuation of the previous item
                 items[-1]["text"] = (items[-1]["text"] + " " + line).strip()
@@ -135,6 +144,10 @@ def parse_ksec_table(t: Table, plan: str | None) -> list[dict[str, Any]]:
         if _category_columns(Table(rows=[row], page=t.page)):
             continue  # repeated header after a page break
         m = RE_PLO_CELL.match(first)
+        label_j = 0  # a parent PLO sits one column right in 25500091109354 ('PLO2' over its Subs)
+        if not m and not first and len(row) > 1:
+            m = RE_PLO_CELL.match((row[1] or "").strip())
+            label_j = 1 if m else 0
         has_items = any((c or "").strip() for c in row[1:])
         if m:
             code = re.sub(r"\s+", "", m.group(1).upper())
@@ -145,7 +158,7 @@ def parse_ksec_table(t: Table, plan: str | None) -> list[dict[str, Any]]:
                     "group": group,
                     "text": re.sub(r"\s+", " ", m.group(2)).strip(),
                     "items": [],
-                    "meta": meta("high", t.page, first),
+                    "meta": meta("high", t.page, (row[label_j] or "").strip()),
                 }
             )
         elif first and not has_items:
@@ -153,7 +166,7 @@ def parse_ksec_table(t: Table, plan: str | None) -> list[dict[str, Any]]:
             continue
         elif not plos:
             continue
-        for j in range(1, len(row)):
+        for j in range(label_j + 1, len(row)):
             if (row[j] or "").strip():
                 plos[-1]["items"].extend(parse_cell(row[j], _nearest(cols, j), t.page))
     return plos
