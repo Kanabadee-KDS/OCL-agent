@@ -1835,6 +1835,39 @@ def test_mapping_42_geo_row_running_on_under_a_repeated_header() -> None:
     assert rows == {"ชว222": {"K1": ["K1-1"], "K2": ["K2-1", "K2-2"]}, "ชว297": {"S1": ["S1-1"]}}
 
 
+def test_mapping_42_geo_header_letter_over_number() -> None:
+    """MIG-3f-3e: a header written 'K' on one line and '1' under it (25540091103385 p.77–91)
+    puts a row of bare numbers in the header, one under each column and equal to its PLO
+    number. It is part of the header, not values of the course above: read as values it gave
+    the last course of each page K1-1 · S2-2 … for every column."""
+    from ocl_api.extract.mapping import extract_mapping
+
+    def page(no: int, course: str, values: list[tuple[int, str]]) -> Table:
+        head = [
+            ["ชุดวิชา/รายวิชา", "", ""],
+            ["", "PLO1", "PLO2"],
+            ["", "K S E C", "K S E C"],
+            ["", "1 1 1 1", "2 2 2 2"],
+        ]
+        xs = [100, 120, 140, 160, 200, 220, 240, 260]
+        words = [
+            *_geo_words(no, 25, (130, "PLO1"), (230, "PLO2")),
+            *_geo_words(no, 35, *zip(xs, "KSECKSEC", strict=True)),
+            *_geo_words(no, 45, *zip(xs, "11112222", strict=True)),
+            *_geo_words(no, 55, *values),
+        ]
+        bands = [[no, 10, 20], [no, 20, 30], [no, 30, 40], [no, 40, 50], [no, 50, 60]]
+        return Table(rows=[*head, [course, "", ""]], page=no, geo={"rows": bands, "words": words})
+
+    p77 = page(77, "มศว197 พลเมืองไทยและพลเมืองโลก", [(100, "2,3"), (120, "1,2"), (140, "3"), (160, "2")])  # fmt: skip
+    p78 = page(78, "ศษ131 จิตวิทยาสำหรับครู", [(120, "2,3"), (160, "4"), (200, "1")])
+    rows = {r["course_code"]: r["by_column"] for r in extract_mapping(_map_doc(p77, p78)).data["ksec_rows"]}  # fmt: skip
+    assert rows == {
+        "มศว197": {"K1": ["K1-2", "K1-3"], "S1": ["S1-1", "S1-2"], "E1": ["E1-3"], "C1": ["C1-2"]},
+        "ศษ131": {"S1": ["S1-2", "S1-3"], "C1": ["C1-4"], "K2": ["K2-1"]},
+    }
+
+
 def _dash_rows(*cells: tuple[str, str]) -> dict:
     """ksec mapping data with one course whose cells under key hold value ('K3', '8-10')."""
     from ocl_api.extract.mapping import _note_dashes, cell_codes

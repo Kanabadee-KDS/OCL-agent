@@ -535,6 +535,20 @@ def geo_headers(t: Table, header_i: int) -> list[tuple[float, str, str]] | None:
     return out if len(out) >= 4 else None
 
 
+def _header_number_row(vals: list[list], heads: list[tuple[float, str, str]], gap: float) -> bool:
+    """The number line of a header written 'K' over '1' (25540091103385 p.77–91): one bare
+    number under nearly every header, each the PLO number of the header right above it. Read
+    as values it gave the course above K1-1 · S2-2 … L6-6 (MIG-3f-3e)."""
+    if len(vals) < max(4, 0.8 * len(heads)):
+        return False
+    for w in vals:
+        x = (w[1] + w[2]) / 2
+        hx, _, n = min(heads, key=lambda h: abs(h[0] - x))
+        if abs(hx - x) > 0.3 * gap or w[4].strip() != n:
+            return False
+    return True
+
+
 def _parse_ksec_geo(
     t: Table, header_i: int, heads: list[tuple[float, str, str]], carry: dict[str, Any] | None
 ) -> list[dict[str, Any]]:
@@ -562,6 +576,8 @@ def _parse_ksec_geo(
             for w in words
             if _in_band(w, band) and RE_GEO_VALUE.match(w[4]) and lo <= (w[1] + w[2]) / 2 <= hi
         ]
+        if i < hdr_end and _header_number_row(vals, heads, gap):
+            continue
         first = (row[0] or "").strip()
         m = RE_COURSE.match(first)
         if m:
