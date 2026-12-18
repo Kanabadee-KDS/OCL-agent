@@ -48,6 +48,20 @@ def _is_mark(cell: str) -> bool:
     )
 
 
+def _course_cell(row: list[str]) -> tuple[int, re.Match[str] | None]:
+    """(column, match) of a 4.2 row's course code. Usually column 0; column 1 when column 0
+    is empty and no later cell holds a course: the PDF reader splits an indented course cell
+    so some rows of one table start one column right (25530091102372 p.94 'มศว193' while
+    'มศว191' is in column 0 · 25530091102078 p.44–49 · MIG-3f-3c-1)."""
+    m = RE_COURSE.match((row[0] or "").strip()) if row else None
+    if m or not row or (row[0] or "").strip() or len(row) < 2:
+        return 0, m
+    m = RE_COURSE.match((row[1] or "").strip())
+    if m and not any(RE_COURSE.match((c or "").strip()) for c in row[2:]):
+        return 1, m
+    return 0, None
+
+
 def _course_rows(t: Table, header_i: int) -> list[list[str]]:
     return [r for r in t.rows[header_i + 1 :] if RE_COURSE.match((r[0] or "").strip())]
 
@@ -579,7 +593,7 @@ def _parse_ksec_geo(
         if i < hdr_end and _header_number_row(vals, heads, gap):
             continue
         first = (row[0] or "").strip()
-        m = RE_COURSE.match(first)
+        _, m = _course_cell(row)
         if m:
             cur = {
                 "course_code": re.sub(r"\s+", "", m.group(1)),
@@ -632,8 +646,8 @@ def parse_ksec_mapping_table(t: Table, carry: dict[str, Any] | None) -> list[dic
         if any(RE_KSEC_HEADER.match(c or "") for c in row[1:]):
             continue  # header rows
         first = (row[0] or "").strip()
-        has_values = any((row[j] or "").strip() for j in cols if j < len(row))
-        m = RE_COURSE.match(first)
+        label_j, m = _course_cell(row)
+        has_values = any((row[j] or "").strip() for j in cols if j < len(row) and j != label_j)
         if m:
             cur = {
                 "course_code": re.sub(r"\s+", "", m.group(1)),
@@ -652,7 +666,7 @@ def parse_ksec_mapping_table(t: Table, carry: dict[str, Any] | None) -> list[dic
             continue
         row = _split_merged_cells(row, cols, inherited_cols)
         for j, (letter, plo_number, inherited) in cols.items():
-            if j >= len(row) or not (row[j] or "").strip():
+            if j >= len(row) or j == label_j or not (row[j] or "").strip():
                 continue
             # PDF column detection splits one cell into a phantom column plus the real
             # one with the same text; keep only the copy under the real header

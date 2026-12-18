@@ -1868,6 +1868,51 @@ def test_mapping_42_geo_header_letter_over_number() -> None:
     }
 
 
+def test_mapping_42_course_code_one_column_right() -> None:
+    """MIG-3f-3c-1: the PDF reader splits an indented course cell, so in one 4.2 table some
+    courses sit in column 1 with column 0 empty (25530091102372 p.94 · 25530091102078
+    p.44–49). They are courses, not values running on from the course above; a row with
+    a course further right is still skipped (25630094000248 p.82)."""
+    from ocl_api.extract.mapping import extract_mapping
+
+    text = Table(
+        rows=[
+            ["", "ชุดวิชา/รายวิชา", "ผลลัพธ์", "", "", ""],
+            ["", "", "PLO1", "", "PLO2", ""],
+            ["", "", "K1", "S1", "K2", "S2"],
+            ["ทศร111 การวาดเส้น", "", "1", "", "", ""],
+            ["", "ทศร242 จิตรกรรม", "", "", "1,2", "3"],
+            ["", "", "", "", "", "4"],  # wrapped cell of ทศร242
+        ],
+        page=44,
+    )  # fmt: skip
+    rows = {r["course_code"]: r["by_column"] for r in extract_mapping(_map_doc(text)).data["ksec_rows"]}  # fmt: skip
+    assert rows == {
+        "ทศร111": {"K1": ["K1-1"]},
+        "ทศร242": {"K2": ["K2-1", "K2-2"], "S2": ["S2-3", "S2-4"]},
+    }
+
+    geo_rows = [
+        ["ชุดวิชา/รายวิชา", "", ""],
+        ["", "PLO1", "PLO2"],
+        ["", "K1 S1", "K2 S2"],
+        ["มศว191 การเรียนรู้", "", ""],
+        ["", "มศว193 การฟังและการพูด", ""],
+        ["", "สขก101 ไม่ใช่วิชา", "สขก102 อยู่ไกลกว่า"],
+    ]
+    words = [
+        *_geo_words(94, 25, (110, "PLO1"), (210, "PLO2")),
+        *_geo_words(94, 35, (100, "K1"), (120, "S1"), (200, "K2"), (220, "S2")),
+        *_geo_words(94, 45, (100, "1")),
+        *_geo_words(94, 55, (120, "2,3"), (200, "1")),
+        *_geo_words(94, 65, (220, "9")),
+    ]
+    bands = [[94, 10 * i + 10, 10 * i + 20] for i in range(len(geo_rows))]
+    geo = Table(rows=geo_rows, page=94, geo={"rows": bands, "words": words})
+    rows = {r["course_code"]: r["by_column"] for r in extract_mapping(_map_doc(geo)).data["ksec_rows"]}  # fmt: skip
+    assert rows == {"มศว191": {"K1": ["K1-1"]}, "มศว193": {"S1": ["S1-2", "S1-3"], "K2": ["K2-1"]}}
+
+
 def _dash_rows(*cells: tuple[str, str]) -> dict:
     """ksec mapping data with one course whose cells under key hold value ('K3', '8-10')."""
     from ocl_api.extract.mapping import _note_dashes, cell_codes
