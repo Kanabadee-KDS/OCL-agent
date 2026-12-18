@@ -77,8 +77,21 @@ def _course_cell(row: list[str]) -> tuple[int, re.Match[str] | None]:
     return 0, None
 
 
-def _course_rows(t: Table, header_i: int) -> list[list[str]]:
-    return [r for r in t.rows[header_i + 1 :] if RE_COURSE.match((r[0] or "").strip())]
+# 'รายวิชาที่ 3 บธบ161 ธุรกิจ…' (25580091101376 p.48): the code after a running number
+RE_COURSE_NO = re.compile(r"^\s*รายวิชาที่\s*\d+\s+(?=[ก-ฮ]{2,4}\s?\d{3})")
+
+
+def row_label(row: list[str], limit: int) -> str:
+    """The course / group cell of a 4.1 row: the first cell with text left of the PLO columns.
+    Column detection puts it in column 2 or 3 on some pages (25540091101664 p.53 ·
+    25510091108016 p.50, by indent · 25530091102091 p.52), where column 1 is empty; those
+    pages' courses were never read (MIG-3f-3c-7a)."""
+    first = next((c.strip() for c in row[: max(limit, 1)] if (c or "").strip()), "")
+    return RE_COURSE_NO.sub("", first)
+
+
+def _course_rows(t: Table, header_i: int, limit: int = 1) -> list[list[str]]:
+    return [r for r in t.rows[header_i + 1 :] if RE_COURSE.match(row_label(r, limit))]
 
 
 def mark_columns(t: Table, header_i: int, cols: dict[int, str]) -> dict[int, str]:
@@ -89,13 +102,19 @@ def mark_columns(t: Table, header_i: int, cols: dict[int, str]) -> dict[int, str
     column left of their header (header text centred in a span of 3, marks in the span's
     first column); (3) a merged PLO cell spans empty header cells to its right."""
     out = dict(cols)
+    limit = min(cols, default=1)
     if header_i + 1 < len(t.rows):
         for j, c in enumerate(t.rows[header_i + 1]):
             m = RE_SUB_PLO_COL.match(c or "")
             if m and j > 0:
                 out[j] = f"PLO{m.group(1)}.{m.group(2)}"
     marked = sorted(
-        {j for r in _course_rows(t, header_i) for j, c in enumerate(r) if j > 0 and _is_mark(c)}
+        {
+            j
+            for r in _course_rows(t, header_i, limit)
+            for j, c in enumerate(r)
+            if j > 0 and _is_mark(c)  # marks may sit one column left of their header
+        }
     )
     off = [j for j in marked if j not in out]
     shift = bool(off) and sum((j + 1) in cols for j in off) * 2 > len(off)
@@ -117,11 +136,18 @@ def parse_mapping_table(t: Table) -> list[dict[str, Any]]:
     if not found:
         return []
     header_i, header_cols = found
+    if len(header_cols) - len(set(header_cols.values())) >= 2:
+        # two course lists side by side under a repeated PLO header set: the year plan (ภาค 1 |
+        # ภาค 2 · 25540091105139 pp.62-66 · 25510091108027 pp.82-85), not the 4.1 map; read as
+        # one it marks the left course with the right one's PLOs. One repeated name is a
+        # phantom column of a merged header (25620091100299 'PLO5' twice).
+        return []
     cols = mark_columns(t, header_i, header_cols)
+    limit = min(header_cols, default=1)
     rows: list[dict[str, Any]] = []
     group: str | None = None
     for row in t.rows[header_i + 1 :]:
-        first = (row[0] or "").strip()
+        first = row_label(row, limit)
         if not first:
             continue
         m = RE_COURSE.match(first)

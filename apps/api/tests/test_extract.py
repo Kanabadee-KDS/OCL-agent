@@ -1296,6 +1296,58 @@ def test_mapping_major_tables_with_their_own_sub_plo() -> None:
     assert checks["mapping_has_all_plos"].message.endswith(": PLO6")
 
 
+def test_mapping_41_course_cell_off_column_one_and_year_plan_skipped() -> None:
+    """MIG-3f-3c-7a: 4.1 pages whose course cell sits in column 2 (25540091101664 p.53), or
+    starts 'รายวิชาที่ 3' (25580091101376 p.48), were never read; a group heading indented into
+    column 2 was missed too. The year plan beside it (ภาค 1 | ภาค 2 under a repeated PLO set)
+    is not the map; a single repeated header is a phantom column and stays."""
+    from ocl_api.extract.mapping import extract_mapping
+
+    head = [["ชุดวิชา/รายวิชา", "", "ผลลัพธ์การเรียนรู้", ""], ["", "", "PLO1", "PLO2"]]
+    p52 = Table(rows=[*head, ["ทชว361 ชีววิทยา", "", "●", ""]], page=52)
+    p53 = Table(
+        rows=[
+            *head,
+            ["", "ชุดวิชาที่ 4 โครงงาน", "", ""],
+            ["", "ทชว362 โครงงานวิจัย", "", "●"],
+            ["รายวิชาที่ 3 บธบ161 ธุรกิจ", "", "●", "●"],
+        ],
+        page=53,
+    )
+    plan = Table(
+        rows=[
+            [
+                "รหัสวิชา",
+                "ชุดวิชา/รายวิชา",
+                "PLO1",
+                "PLO2",
+                "รหัสวิชา",
+                "ชุดวิชา/รายวิชา",
+                "PLO1",
+                "PLO2",
+            ],  # fmt: skip
+            ["ทชว361", "ชีววิทยา", "●", "", "ทชว362", "โครงงานวิจัย", "●", "●"],
+        ],
+        page=60,
+    )
+    rows = {r["course_code"]: r for r in extract_mapping(_map_doc(p52, p53, plan)).data["rows"]}
+    assert {c: r["plos"] for c, r in rows.items()} == {
+        "ทชว361": ["PLO1"],
+        "ทชว362": ["PLO2"],
+        "บธบ161": ["PLO1", "PLO2"],
+    }, "the year plan adds no PLO"
+    assert rows["ทชว362"]["group"] == "ชุดวิชาที่ 4 โครงงาน"
+    phantom = Table(
+        rows=[
+            ["ชุดวิชา/รายวิชา", "", "", ""],
+            ["", "PLO1", "PLO2", "PLO2"],
+            ["อสส103 แฟชั่น", "●", "", ""],
+        ],  # fmt: skip
+        page=61,
+    )
+    assert [r["course_code"] for r in extract_mapping(_map_doc(phantom)).data["rows"]] == ["อสส103"]
+
+
 def test_mapping_plo_rows_inferred_from_42_when_no_41_table() -> None:
     t = Table(
         rows=[
