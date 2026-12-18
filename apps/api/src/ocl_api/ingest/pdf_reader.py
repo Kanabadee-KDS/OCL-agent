@@ -234,6 +234,13 @@ class PdfReader:
     def _page_blocks(self, doc: pymupdf.Document, page: pymupdf.Page, pno: int) -> list[Block]:
         items: list[tuple[float, int, Block]] = []  # (y0, order, block)
         order = 0
+        if page.rotation and upright_text(page):
+            # MIG-3f-3c-5: a landscape table page turned by /Rotate (25630094000248 pp.75-94).
+            # Text and words come in unrotated coordinates but find_tables works in rotated
+            # ones, so every cell took the text of another place. Read it unrotated (in memory
+            # only), where the text runs left to right and the table stands as drawn.
+            page.set_rotation(0)
+            self.notes.append(f"page {pno}: /Rotate ignored, text upright without it")
         lines = self._lines(page)
 
         tables = self._tables(page, pno, lines)
@@ -588,6 +595,18 @@ RE_GEO_WORD = re.compile(
     r"|⟨sym [^⟩]+⟩|[^\w]{1,3}|x)$",
     re.I,
 )
+
+
+def upright_text(page: pymupdf.Page) -> bool:
+    """The page's text runs left to right in its unrotated coordinates (its /Rotate only turns
+    it for display), and there is text at all: a rotated scan has none and stays as it is."""
+    dirs = [
+        line["dir"]
+        for b in page.get_text("dict")["blocks"]
+        for line in b.get("lines", [])
+        if "".join(s["text"] for s in line["spans"]).strip()
+    ]
+    return len(dirs) >= 5 and sum(1 for d in dirs if d[0] > 0.99) >= 0.8 * len(dirs)
 
 
 # a page with this many rule segments is ruled like a table (MIG-3f-3c-3: in the 60 migration

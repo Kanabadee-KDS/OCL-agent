@@ -365,3 +365,29 @@ def test_ruled_table_missed_by_layout_model(tmp_path: Path, monkeypatch) -> None
     off.find_tables_kwargs = {"use_layout": False}
     assert [b.rows for b in off.read().blocks if isinstance(b, Table)] == [rows]
     assert calls == [{"use_layout": False}]
+
+
+def test_rotated_landscape_table_page(tmp_path: Path) -> None:
+    """MIG-3f-3c-5: a landscape table page turned for display by /Rotate 270 (25630094000248
+    pp.75-94). Text came in unrotated coordinates and table cells in rotated ones, so each
+    cell took another cell's text. The page is now read unrotated; a rotated page without
+    text (a scan) keeps its rotation."""
+    f = tmp_path / "rotated.pdf"
+    doc = pymupdf.open()
+    page = doc.new_page(width=792, height=612)
+    rows = [["Course", "PLO1", "PLO2", "PLO3"], ["ABC101", "1", "", "2"], ["ABC102", "", "3", ""]]
+    _draw_table(page, 72, 100, rows)
+    for k in range(4):
+        page.insert_text((72, 300 + 14 * k), f"Line {k} of the notes under the table", fontsize=9)
+    page.set_rotation(270)
+    scan = doc.new_page(width=792, height=612)
+    scan.insert_image(pymupdf.Rect(72, 72, 172, 172), stream=PNG)
+    scan.set_rotation(270)
+    doc.save(str(f))
+    doc.close()
+
+    read = PdfReader(f, tmp_path / "assets", ocr=False).read()
+    assert [t.rows for t in read.blocks if isinstance(t, Table)] == [rows]
+    assert [n for n in read.notes if "/Rotate" in n] == [
+        "page 1: /Rotate ignored, text upright without it"
+    ]
