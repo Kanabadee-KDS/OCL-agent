@@ -17,7 +17,9 @@ from typing import Any
 from ocl_api.extract.base import PartResult, chapter, meta, subsection, tables
 from ocl_api.ingest.model import Document, Table
 
-RE_PLO_COL = re.compile(r"^\s*PLO\s?(\d+)\*?\s*$", re.I)  # "PLO4*" carries a footnote
+# "PLO4*" carries a footnote · "PLO5.2" is a Sub-PLO column: 25600091100221 gives each of its
+# 11 majors a PLO5.x column next to PLO1-4, and its marks were dropped (MIG-3f-3c-6)
+RE_PLO_COL = re.compile(r"^\s*PLO\s?(\d+(?:\.\d+)?)\*?\s*$", re.I)
 RE_SUB_PLO_COL = re.compile(r"^\s*(?:sub\s*)?PLO\s?(\d+)\.(\d+)\*?\s*$", re.I)
 RE_COURSE = re.compile(r"^\s*([ก-ฮ]{2,4}\s?\d{3}(?:-\d)?)\s*(.*)$")
 # "⚫" (U+26AB) is what Word's own bullet becomes in several books; "!" is the text layer of a
@@ -278,11 +280,16 @@ def extract_mapping(doc: Document, gateway=None) -> PartResult:  # noqa: ARG001 
     # that exact set (split-per-group layouts) or carry PLO columns no accepted table has (a
     # wide table split by columns: PLO1–2 on one page, PLO3–7 on the next · MIG-3f-1). A
     # partly overlapping set (the 4-ด้าน table) stays out.
+    # Sets are compared by top-level PLO: each major of 25600091100221 has PLO1-4 plus its own
+    # Sub-PLO PLO5.1 … PLO5.11, one set per major that is the same split layout (MIG-3f-3c-6).
     primary = max(marked, key=lambda m: len(m[2]))
-    groups = [set(primary[1].values())]
+    groups = [{_plo_parent(c) for c in primary[1].values()}]
+    sub_cols: set[str] = set()
     best: list[dict[str, Any]] = []
     for t, cols, rows in [primary, *(m for m in marked if m is not primary)]:
-        s = set(cols.values())
+        s = {_plo_parent(c) for c in cols.values()}
+        if s in groups or s.isdisjoint(set().union(*groups)):
+            sub_cols |= {c for c in cols.values() if c != _plo_parent(c)}
         if s in groups:
             best.extend(rows)
         elif s.isdisjoint(set().union(*groups)):
@@ -290,7 +297,8 @@ def extract_mapping(doc: Document, gateway=None) -> PartResult:  # noqa: ARG001 
             best.extend(rows)
         else:
             res.notes.append(f"skipped table p.{t.page} with PLO columns {sorted(s)}")
-    best_cols = {i: c for i, c in enumerate(sorted(set().union(*groups), key=_plo_key))}
+    top = {c for c in set().union(*groups) if not any(_plo_parent(x) == c for x in sub_cols)}
+    best_cols = {i: c for i, c in enumerate(sorted(top | sub_cols, key=_plo_key))}
     # merge duplicates (same course listed twice keeps the union of marks)
     merged: dict[str, dict[str, Any]] = {}
     for r in best:
@@ -828,6 +836,11 @@ def extract_ksec_mapping(doc: Document) -> dict[str, Any]:
     out = {"ksec_columns": columns, "ksec_rows": list(merged.values())}
     out["dash_notes"] = resolve_dash_codes(out)
     return out
+
+
+def _plo_parent(code: str) -> str:
+    """'PLO5.2' -> 'PLO5' · 'PLO3' stays."""
+    return code.split(".")[0]
 
 
 def _plo_key(code: str) -> tuple[int, ...]:

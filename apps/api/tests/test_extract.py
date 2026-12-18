@@ -1192,6 +1192,40 @@ def test_mapping_table_split_by_columns_across_pages() -> None:
     assert r.data["plo_codes"] == ["PLO1", "PLO2", "PLO3", "PLO4", "PLO5"]
 
 
+def test_mapping_major_tables_with_their_own_sub_plo() -> None:
+    """MIG-3f-3c-6: 25600091100221 maps each of its 11 majors in its own table, PLO1–4 plus the
+    major's Sub-PLO ('PLO5.1' · 'PLO5.2' …). The Sub-PLO header was not a PLO column, so its
+    marks were dropped; read as one, each table had its own PLO set and only the biggest stayed."""
+    from ocl_api.extract.mapping import extract_mapping
+
+    def major(page: int, sub: str, body: list[list[str]]) -> Table:
+        head = [["ชุดวิชา/รายวิชา", "ผลลัพธ์การเรียนรู้", "", ""], ["", "PLO1", "PLO2", sub]]
+        return Table(rows=[*head, *body], page=page)
+
+    r = extract_mapping(
+        _map_doc(
+            major(
+                255,
+                "PLO5.1",
+                [["ปฐว111 พัฒนาการเด็ก", "●", "", "●"], ["ศษ391 ปฏิบัติการสอน", "●", "●", "●"]],
+            ),  # fmt: skip
+            major(
+                259,
+                "PLO5.2",
+                [["กตช111 การศึกษาตลอดชีวิต", "●", "●", "●"], ["ศษ391 ปฏิบัติการสอน", "●", "●", "●"]],
+            ),  # fmt: skip
+            major(263, "PLO5.3", [["กปถ111 ประถมศึกษา", "", "●", ""]]),
+        )
+    )
+    assert {x["course_code"]: x["plos"] for x in r.data["rows"]} == {
+        "ปฐว111": ["PLO1", "PLO5.1"],
+        "ศษ391": ["PLO1", "PLO2", "PLO5.1", "PLO5.2"],
+        "กตช111": ["PLO1", "PLO2", "PLO5.2"],
+        "กปถ111": ["PLO2"],
+    }
+    assert r.data["plo_codes"] == ["PLO1", "PLO2", "PLO5.1", "PLO5.2", "PLO5.3"]
+
+
 def test_mapping_plo_rows_inferred_from_42_when_no_41_table() -> None:
     t = Table(
         rows=[
