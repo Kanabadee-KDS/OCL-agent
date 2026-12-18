@@ -1348,6 +1348,76 @@ def test_mapping_41_course_cell_off_column_one_and_year_plan_skipped() -> None:
     assert [r["course_code"] for r in extract_mapping(_map_doc(phantom)).data["rows"]] == ["อสส103"]
 
 
+def test_mapping_42_only_course_inferred_unless_its_code_has_a_41_twin() -> None:
+    """MIG-3f-3c-7b: a course listed in 4.2 but not 4.1 gets a flagged row inferred from 4.2.
+    When 4.1 has a twin code only it has (สคศ101 | สคศ111 · ศษ261 | กศบ261), one table
+    misprints the code: no row is inferred, a note names the pair."""
+    from ocl_api.extract.base import PartResult
+    from ocl_api.extract.mapping import _code_twins, _ksec_only_rows
+
+    assert _code_twins("สคศ101", "สคศ111") and _code_twins("ศษ261", "กศบ261")
+    assert not _code_twins("ศษ362", "ศษ261") and not _code_twins("ออส120", "ออส1201")
+    meta = {"source": {"page": 59}, "confidence": "high"}
+
+    def k(code: str, plos: list[str]) -> dict:
+        return {"course_code": code, "course_name": "", "group": None, "plos": plos, "meta": meta}
+
+    res = PartResult(
+        key="mapping",
+        data={
+            "rows": [k("ออส101", ["PLO1"]), k("สคศ101", ["PLO1"])],
+            "ksec_rows": [
+                k("ออส101", ["PLO1"]),
+                k("ออส120", ["PLO3"]),
+                k("สคศ111", ["PLO1"]),
+                k("คณค242", []),
+            ],
+        },
+    )
+    _ksec_only_rows(res)
+    rows = {r["course_code"]: r for r in res.data["rows"]}
+    assert list(rows) == ["ออส101", "สคศ101", "ออส120"] and res.data["count"] == 3
+    assert rows["ออส120"]["plos"] == ["PLO3"]
+    assert rows["ออส120"]["meta"]["inferred"] and rows["ออส120"]["meta"]["confidence"] == "medium"
+    assert not rows["ออส101"]["meta"].get("inferred")
+    assert any("สคศ111 (4.2) | สคศ101 (4.1)" in n for n in res.notes)
+
+
+def test_mapping_merged_header_cell_naming_several_plos() -> None:
+    """MIG-3f-3c-7c: 25580091101376 p.47-49 prints 'PLO6 PLO7 PLO8' in one merged header cell
+    over three mark columns; those marks were dropped. A run of blank cells of another width
+    is not guessed."""
+    from ocl_api.extract.mapping import _plo_columns, extract_mapping
+
+    t = Table(
+        rows=[
+            ["ชุดวิชา/รายวิชา", "ผลลัพธ์", "", "", "", ""],
+            ["", "PLO1", "PLO2", "", "PLO3 PLO4 PLO5", ""],
+            ["บธส342 การออกแบบ", "", "●", "●", "", ""],
+            ["บธส343 การวิจัย", "●", "", "", "", "●"],
+        ],
+        page=49,
+    )
+    rows = {r["course_code"]: r["plos"] for r in extract_mapping(_map_doc(t)).data["rows"]}
+    assert rows == {"บธส342": ["PLO2", "PLO3"], "บธส343": ["PLO1", "PLO5"]}
+    two = Table(rows=[["", "PLO1", "PLO2", "", "PLO3 PLO4 PLO5"]], page=1)
+    assert _plo_columns(two) == (0, {1: "PLO1", 2: "PLO2"})
+
+
+def test_mapping_course_code_with_a_space_inside_the_number() -> None:
+    """MIG-3f-3c-7b: 25520091104024 p.59 prints 'ศษ12 2ภาษาอังกฤษ…'; the row was not a course."""
+    from ocl_api.extract.mapping import extract_mapping
+
+    t = Table(
+        rows=[["ชุดวิชา/รายวิชา", "", ""], ["", "PLO1", "PLO2"], ["ศษ12 2ภาษาอังกฤษ", "●", ""]],
+        page=59,
+    )
+    rows = extract_mapping(_map_doc(t)).data["rows"]
+    assert [(r["course_code"], r["course_name"], r["plos"]) for r in rows] == [
+        ("ศษ122", "ภาษาอังกฤษ", ["PLO1"])
+    ]
+
+
 def test_mapping_plo_rows_inferred_from_42_when_no_41_table() -> None:
     t = Table(
         rows=[
@@ -1480,8 +1550,12 @@ def test_mapping_continuation_page_without_header_keeps_its_courses() -> None:
         page=62,
     )
     r = extract_mapping(_map_doc(p51, p53, far, p61, p62))
-    plos = {x["course_code"]: x["plos"] for x in r.data["rows"]}
+    plos = {x["course_code"]: x["plos"] for x in r.data["rows"] if not x["meta"].get("inferred")}
     assert plos == {"บทย101": ["PLO1"], "บทย217": ["PLO2"], "บทย218": ["PLO1", "PLO2"]}
+    # MIG-3f-3c-7b: บทย102 is in 4.2 only, so its 4.1 row is inferred from 4.2 and flagged
+    inferred = {x["course_code"]: x for x in r.data["rows"] if x["meta"].get("inferred")}
+    assert list(inferred) == ["บทย102"] and inferred["บทย102"]["plos"] == ["PLO1", "PLO2"]
+    assert inferred["บทย102"]["meta"]["confidence"] == "medium"
     ksec = {x["course_code"]: x for x in r.data["ksec_rows"]}
     assert ksec["บทย102"]["by_column"] == {"S1": ["S1-2"], "K2": ["K2-1"], "S2": ["S2-1"]}
     assert ksec["บทย102"]["group"] == "2.2 วิชาบังคับ"

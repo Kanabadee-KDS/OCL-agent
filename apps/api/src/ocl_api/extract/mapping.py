@@ -20,8 +20,11 @@ from ocl_api.ingest.model import Document, Table
 # "PLO4*" carries a footnote · "PLO5.2" is a Sub-PLO column: 25600091100221 gives each of its
 # 11 majors a PLO5.x column next to PLO1-4, and its marks were dropped (MIG-3f-3c-6)
 RE_PLO_COL = re.compile(r"^\s*PLO\s?(\d+(?:\.\d+)?)\*?\s*$", re.I)
+# 'PLO6 PLO7 PLO8' in one merged header cell over three mark columns (25580091101376 p.47-49)
+RE_PLO_RUN = re.compile(r"^(?:\s*PLO\s?\d+\*?){2,}\s*$", re.I)
 RE_SUB_PLO_COL = re.compile(r"^\s*(?:sub\s*)?PLO\s?(\d+)\.(\d+)\*?\s*$", re.I)
-RE_COURSE = re.compile(r"^\s*([ก-ฮ]{2,4}\s?\d{3}(?:-\d)?)\s*(.*)$")
+# 'ศษ12 2ภาษาอังกฤษ…' (25520091104024 p.59): a space can fall inside the number (MIG-3f-3c-7b)
+RE_COURSE = re.compile(r"^\s*([ก-ฮ]{2,4}\s?\d(?:\s?\d){2}(?:-\d)?)\s*(.*)$")
 # "⚫" (U+26AB) is what Word's own bullet becomes in several books; "!" is the text layer of a
 # symbol-font bullet that some exporters write without a symbol font name (MIG-3f-1: every
 # "!" cell in a PLO mapping table of the 60 books is a drawn ● on the page)
@@ -46,6 +49,8 @@ def _plo_columns(t: Table, ksec: bool = False) -> tuple[int, dict[int, str]] | N
             for j, c in enumerate(row)
             if RE_PLO_COL.match(c or "")
         }
+        if not ksec:
+            cols |= _merged_plo_cells(row, cols)
         if len(cols) >= 2:
             return i, cols
         if ksec and len(cols) == 1:
@@ -54,6 +59,27 @@ def _plo_columns(t: Table, ksec: bool = False) -> tuple[int, dict[int, str]] | N
                 return i, cols
             return None
     return None
+
+
+def _merged_plo_cells(row: list[str], cols: dict[int, str]) -> dict[int, str]:
+    """Spread a header cell naming n PLOs over the n columns it covers: the run of blank header
+    cells around it that no other PLO holds. Its marks sat under no PLO and were dropped (14 of
+    40 courses of 25580091101376 · MIG-3f-3c-7c). A run of another width stays unread."""
+    out: dict[int, str] = {}
+    for j, c in enumerate(row):
+        if not RE_PLO_RUN.match(c or ""):
+            continue
+        names = [f"PLO{n}" for n in re.findall(r"PLO\s?(\d+)", c, re.I)]
+        blank = {k for k, x in enumerate(row) if not (x or "").strip() and k not in cols}
+        lo, hi = j, j
+        while lo > 1 and lo - 1 in blank:
+            lo -= 1
+        while hi + 1 in blank:
+            hi += 1
+        span = list(range(lo, hi + 1))
+        if len(span) == len(names):
+            out |= dict(zip(span, names, strict=True))
+    return out
 
 
 def _is_mark(cell: str) -> bool:
@@ -131,16 +157,28 @@ def mark_columns(t: Table, header_i: int, cols: dict[int, str]) -> dict[int, str
     return out
 
 
+RE_COURSE_HEAD = re.compile(r"^\s*(?:รหัสวิชา|ชุดวิชา\s*/\s*รายวิชา)\s*$")
+
+
+def _two_course_lists(t: Table, header_i: int) -> bool:
+    """A header row with 'รหัสวิชา' (or 'ชุดวิชา/รายวิชา') twice: two lists side by side."""
+    return any(
+        sum(bool(RE_COURSE_HEAD.match(c or "")) for c in row) >= 2 for row in t.rows[: header_i + 1]
+    )
+
+
 def parse_mapping_table(t: Table) -> list[dict[str, Any]]:
     found = _plo_columns(t)
     if not found:
         return []
     header_i, header_cols = found
-    if len(header_cols) - len(set(header_cols.values())) >= 2:
+    if len(header_cols) - len(set(header_cols.values())) >= 2 or _two_course_lists(t, header_i):
         # two course lists side by side under a repeated PLO header set: the year plan (ภาค 1 |
         # ภาค 2 · 25540091105139 pp.62-66 · 25510091108027 pp.82-85), not the 4.1 map; read as
         # one it marks the left course with the right one's PLOs. One repeated name is a
-        # phantom column of a merged header (25620091100299 'PLO5' twice).
+        # phantom column of a merged header (25620091100299 'PLO5' twice). A year plan whose
+        # PLO names share merged cells repeats its course headers instead (25490091108069
+        # pp.63-67 'รหัสวิชา' twice · MIG-3f-3c-7c).
         return []
     cols = mark_columns(t, header_i, header_cols)
     limit = min(header_cols, default=1)
@@ -342,7 +380,70 @@ def extract_mapping(doc: Document, gateway=None) -> PartResult:  # noqa: ARG001 
     res.data.update(extract_ksec_mapping(doc))
     res.notes += res.data.pop("dash_notes", [])
     res.data["ksec_count"] = len(res.data["ksec_rows"])
+    _ksec_only_rows(res)
     return res
+
+
+def _inferred_row(r: dict[str, Any]) -> dict[str, Any]:
+    """A Mapping PLO row read off a 4.2 row: the PLOs under whose columns it has an item."""
+    return {
+        "course_code": r["course_code"],
+        "course_name": r.get("course_name"),
+        "group": r.get("group"),
+        "plos": list(r.get("plos") or []),
+        "meta": {
+            **r["meta"],
+            "confidence": "medium",
+            "inferred": True,
+            "note": "อนุมานจากตาราง 4.2: มีเลขข้อ K/S/E/C ในคอลัมน์ของ PLO นั้น",
+        },
+    }
+
+
+def _code_twins(a: str, b: str) -> bool:
+    """Same number under another prefix, or the same prefix with one digit off: one code
+    misprinted in 4.1 or 4.2 (MIG-3f-3c-7b)."""
+    ma, mb = re.match(r"(\D+)(\d+)", a), re.match(r"(\D+)(\d+)", b)
+    if not ma or not mb or len(ma[2]) != len(mb[2]):
+        return False
+    if ma[2] == mb[2]:
+        return True
+    return ma[1] == mb[1] and sum(x != y for x, y in zip(ma[2], mb[2], strict=True)) == 1
+
+
+def _ksec_only_rows(res: PartResult) -> None:
+    """Courses the book lists in 4.2 but not in its 4.1 map get a Mapping PLO row inferred from
+    4.2, flagged like the books without 4.1 (MIG-3f-3c-7b · decided 18 ธ.ค. 2569). 4.2 gives
+    every PLO the 4.1 marks in 96% of the courses that have both, plus extra ones in 33%, so
+    the reviewer sees the flag. A 4.2 row with no PLO adds nothing.
+
+    A 4.2 code whose twin sits only in 4.1 (สคศ111 | สคศ101 · กศบ261 | ศษ261) is a typo in one
+    of the two tables, mostly 4.2 (6 of 8 books): inferring it would add a course the book
+    does not have, so it is left to the reviewer with a note."""
+    have = {r["course_code"] for r in res.data["rows"]}
+    ks = res.data.get("ksec_rows") or []
+    only_41 = have - {r["course_code"] for r in ks}
+    extra, typo = [], []
+    for r in ks:
+        if r["course_code"] in have or not r.get("plos"):
+            continue
+        twin = next((c for c in sorted(only_41) if _code_twins(c, r["course_code"])), None)
+        if twin:
+            typo.append(f"{r['course_code']} (4.2) | {twin} (4.1)")
+        else:
+            extra.append(_inferred_row(r))
+    if typo:
+        res.notes.append(
+            "course codes that differ between 4.1 and 4.2, not inferred: " + ", ".join(typo)
+        )
+    if not extra:
+        return
+    res.data["rows"] += extra
+    res.data["count"] = len(res.data["rows"])
+    res.notes.append(
+        f"course × PLO inferred from the 4.2 table for {len(extra)} courses not in 4.1: "
+        + ", ".join(r["course_code"] for r in extra)
+    )
 
 
 def _plo_rows_from_ksec(res: PartResult) -> None:
@@ -350,22 +451,7 @@ def _plo_rows_from_ksec(res: PartResult) -> None:
     numbers, no ● column per PLO): a course with any item under a PLO's columns is mapped to
     that PLO. Flagged inferred so the reviewer sees it was not a mark in the book (MIG-3f-1)."""
     ks = res.data.get("ksec_rows") or []
-    rows = [
-        {
-            "course_code": r["course_code"],
-            "course_name": r.get("course_name"),
-            "group": r.get("group"),
-            "plos": list(r.get("plos") or []),
-            "meta": {
-                **r["meta"],
-                "confidence": "medium",
-                "inferred": True,
-                "note": "อนุมานจากตาราง 4.2: มีเลขข้อ K/S/E/C ในคอลัมน์ของ PLO นั้น",
-            },
-        }
-        for r in ks
-        if r.get("plos")
-    ]
+    rows = [_inferred_row(r) for r in ks if r.get("plos")]
     if not rows:
         return
     res.data["rows"] = rows
