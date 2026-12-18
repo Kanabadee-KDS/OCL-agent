@@ -143,10 +143,15 @@ def parse_mapping_table(t: Table) -> list[dict[str, Any]]:
 
 def _header_end(t: Table, header_i: int) -> int:
     """First row after the PLO header row that is not a header row (sub-PLO / K-S-E-C rows
-    have an empty first cell)."""
+    have an empty first cell, or hold K/S/E/C headers next to the wrapped end of the title:
+    'หลักสูตร | K1 | S1 …' in 25530091102089 p.107 · MIG-3f-3c-4)."""
     i = header_i + 1
-    while i < len(t.rows) and not (t.rows[i][0] or "").strip():
-        if any(RE_COURSE.match((c or "").strip()) for c in t.rows[i]):
+    while i < len(t.rows):
+        row = t.rows[i]
+        ksec_row = sum(bool(RE_KSEC_SUB_HEADER.match(c or "")) for c in row[1:]) >= 3
+        if (row[0] or "").strip() and not ksec_row:
+            break
+        if any(RE_COURSE.match((c or "").strip()) for c in row):
             break
         i += 1
     return i
@@ -169,11 +174,16 @@ def _head_geo(t: Table, n_head: int) -> dict[str, Any] | None:
     return {"rows": bands, "words": words}
 
 
-def with_carried_headers(candidates: list[Table]) -> list[Table]:
+def with_carried_headers(candidates: list[Table], ksec: bool = False) -> list[Table]:
     """A mapping table that runs onto the next page often has no header there; the page was
     skipped and its courses lost (25480091109069 p.60 · 25690094023601 p.53 · MIG-3f-3).
     A table without a PLO header row that directly follows a PLO-headed table (same or next
-    page, same column count, has course rows) gets that table's header rows put back."""
+    page, same column count, has course rows) gets that table's header rows put back.
+
+    For 4.2 (`ksec`) the column count may differ when both tables sit on the same page and
+    carry word positions: values are placed by x, not by column, and the reader splits one
+    ruled table in two at a full-width group row (25530091102089 p.107: 25 columns above
+    '2.3 วิชาบังคับ', 13 below · MIG-3f-3c-4)."""
     out: list[Table] = []
     # header rows, n_cols, last page covered (ingest merges a table running over pages)
     head: tuple[list[list[str]], int, int | None] | None = None
@@ -188,10 +198,19 @@ def with_carried_headers(candidates: list[Table]) -> list[Table]:
             out.append(t)
             continue
         has_courses = any(RE_COURSE.match((r[0] or "").strip()) for r in t.rows)
+        same_cols = head is not None and t.n_cols == head[1]
+        by_x = (
+            ksec
+            and head is not None
+            and head_geo is not None
+            and bool(t.geo)
+            and len(t.geo["rows"]) == len(t.rows)
+            and t.page == head[2]
+        )
         if (
             head is not None
             and has_courses
-            and t.n_cols == head[1]
+            and (same_cols or by_x)
             and t.page is not None
             and head[2] is not None
             and 0 <= t.page - head[2] <= 1
@@ -579,6 +598,21 @@ def _header_number_row(vals: list[list], heads: list[tuple[float, str, str]], ga
     return True
 
 
+RE_GROUP_WORD = re.compile(r"^(ชุดวิชา|หมวด|กลุ่ม|วิชา)")
+
+
+def _name_run_on(first: str, row: list[str]) -> bool:
+    """A first cell that can only be the rest of the course name above: no digit (a group
+    'ชุดวิชาที่ 6', a misread code 'ผสl222', a stray '81 12'), no group word, and no
+    course in any other cell."""
+    return (
+        bool(first)
+        and not re.search(r"\d", first)
+        and not RE_GROUP_WORD.match(first)
+        and not any(RE_COURSE.match((c or "").strip()) for c in row[1:])
+    )
+
+
 def _parse_ksec_geo(
     t: Table, header_i: int, heads: list[tuple[float, str, str]], carry: dict[str, Any] | None
 ) -> list[dict[str, Any]]:
@@ -592,6 +626,7 @@ def _parse_ksec_geo(
     rows: list[dict[str, Any]] = []
     group: str | None = None
     cur = carry
+    runs_on = False  # the row above is the current course or its run-on
     words = t.geo["words"]
     for i in range(header_i + 1, len(t.rows)):
         row, band = t.rows[i], t.geo["rows"][i]
@@ -620,15 +655,21 @@ def _parse_ksec_geo(
             }
             rows.append(cur)
         elif first and not vals:
-            group = first
+            group, runs_on = first, False
             continue
+        elif runs_on and cur is not None and vals and _name_run_on(first, row):
+            # the wrapped end of the course name opens a row of its own and takes the
+            # second line of the values with it (25530091102089 p.107 'ออกแบบ' · MIG-3f-3c-4)
+            cur["course_name"] = (cur["course_name"] or "") + first
         elif first or not vals or any(RE_COURSE.match((c or "").strip()) for c in row[1:]):
+            runs_on = False
             # only a row with an empty first cell continues the course above; text there that
             # is not a course code (a stray '81 12' line, 25540091103396 p.81) gives nothing,
             # nor does a row whose courses landed in other cells (25630094000248 p.82)
             continue
         if cur is None:
             continue
+        runs_on = True
         cells: dict[tuple[str, str], list[str]] = {}
         for w in sorted(vals, key=lambda w: (w[3], w[1])):
             _, letter, n = min(heads, key=lambda h: abs(h[0] - (w[1] + w[2]) / 2))
@@ -707,7 +748,7 @@ def extract_ksec_mapping(doc: Document) -> dict[str, Any]:
     if ch4 is None:
         return {"ksec_columns": [], "ksec_rows": []}
     candidates = list(tables(subsection(ch4.blocks, "4"))) or list(tables(ch4.blocks))
-    candidates = with_carried_headers(candidates)
+    candidates = with_carried_headers(candidates, ksec=True)
     rows: list[dict[str, Any]] = []
     columns: list[str] = []
     carry: dict[str, Any] | None = None

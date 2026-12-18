@@ -1961,6 +1961,51 @@ def test_mapping_42_single_plo_and_sub_plo_tables() -> None:
     assert _plo_columns(stray, ksec=True) is None
 
 
+def test_mapping_42_title_row_header_and_wrapped_name() -> None:
+    """MIG-3f-3c-4: 25530091102089 p.107 writes the end of the title 'หลักสูตร' in the first
+    cell of its K/S/E/C row, so that row ended the header and the table fell to the text path,
+    which read the book's repeated 'E1 C1' under PLO3 as PLO1. A course name that wraps opens
+    a row 'ออกแบบ' holding the second line of the values; it continues the course, while a
+    group row with values ('ชุดวิชาที่ 2', a misread code) still does not. The lower part
+    of the page, cut off as a table of fewer columns, keeps the header by x."""
+    from ocl_api.extract.mapping import extract_mapping
+
+    rows = [
+        ["ชุดวิชา/รายวิชา ผลลัพธ์", "PLO1", "", "PLO2", ""],
+        ["หลักสูตร", "K1", "C1", "K1", "C1"],
+        ["อบส102 ประวัติศาสตร์ศิลปะและการ", "", "", "", "1,2,"],
+        ["ออกแบบ", "1", "", "", "4"],
+        ["ชุดวิชาที่ 2 ทุนทางวัฒนธรรม", "", "3", "", ""],
+        ["อบส200 ทุนทางวัฒนธรรม", "", "1", "2", ""],
+    ]
+    bands = [[107, 10 * i + 10, 10 * i + 20] for i in range(len(rows))]
+    words = [
+        *_geo_words(107, 15, (110, "PLO1"), (150, "PLO2")),
+        *_geo_words(107, 25, (100, "K1"), (120, "C1"), (140, "K1"), (160, "C1")),
+        *_geo_words(107, 35, (160, "1,2,")),
+        *_geo_words(107, 45, (100, "1"), (160, "4")),
+        *_geo_words(107, 55, (120, "3")),
+        *_geo_words(107, 65, (120, "1"), (140, "2")),
+    ]
+    t = Table(rows=rows, page=107, geo={"rows": bands, "words": words})
+    # the reader cut the same ruled table at '2.3 วิชาบังคับ': fewer columns, no header
+    low = Table(
+        rows=[["2.3 วิชาบังคับ", ""], ["อบส110 การเขียนแบบ", "1"]],
+        page=107,
+        geo={
+            "rows": [[107, 80, 90], [107, 90, 100]],
+            "words": _geo_words(107, 95, (120, "1"), (160, "2")),
+        },
+    )
+    got = {r["course_code"]: r for r in extract_mapping(_map_doc(t, low)).data["ksec_rows"]}
+    assert {c: r["by_column"] for c, r in got.items()} == {
+        "อบส102": {"C2": ["C2-1", "C2-2", "C2-4"], "K1": ["K1-1"]},
+        "อบส200": {"C1": ["C1-1"], "K2": ["K2-2"]},
+        "อบส110": {"C1": ["C1-1"], "C2": ["C2-2"]},
+    }
+    assert got["อบส102"]["course_name"] == "ประวัติศาสตร์ศิลปะและการออกแบบ"
+
+
 def _dash_rows(*cells: tuple[str, str]) -> dict:
     """ksec mapping data with one course whose cells under key hold value ('K3', '8-10')."""
     from ocl_api.extract.mapping import _note_dashes, cell_codes
