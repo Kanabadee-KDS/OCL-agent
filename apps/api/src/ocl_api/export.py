@@ -341,6 +341,18 @@ def rows_modules(b: Book) -> Iterator[dict[str, Any]]:
         }
 
 
+# '2.2.3.8 ชุดวิชาการออกแบบ… (Event Design) การออกแบบการจัดแสดงสินค้า': the module heading
+# above the course ran into its name (18 courses in 4 books, MIG-3f-3c-12). The user chose
+# to flag them for the reviewer rather than cut the heading (18 ธ.ค. 2569).
+RE_NAME_WITH_HEADING = re.compile(r"^\s*(?:\d+(?:\.\d+)+\.?|\d+[.)])\s*ชุด")
+
+
+def course_review(c: dict[str, Any]) -> str:
+    if RE_NAME_WITH_HEADING.match(c.get("name_th") or ""):
+        return "ชื่อวิชาอาจมีหัวข้อชุดวิชาติดมาข้างหน้า ให้ตรวจชื่อกับเล่ม"
+    return ""
+
+
 def rows_courses(b: Book) -> Iterator[dict[str, Any]]:
     for c in (b.parts.get("courses") or {}).get("courses") or []:
         h = c.get("hours") or {}
@@ -361,11 +373,63 @@ def rows_courses(b: Book) -> Iterator[dict[str, Any]]:
             "description_th": cell(c.get("description_th")),
             "description_en": cell(c.get("description_en")),
             "note": cell((c.get("meta") or {}).get("note")),
+            "review": course_review(c),
             **meta_cols(c.get("meta")),
         }
 
 
+def _plo_list(plos: Iterable[str]) -> str:
+    return ", ".join(plos) or "ไม่มี PLO"
+
+
+def mapping_review(b: Book) -> tuple[dict[str, str], dict[str, str]]:
+    """Notes for whoever checks the book, per course: (4.1 rows, 4.2 rows). The customer reads
+    them in column 'หมายเหตุให้ผู้ตรวจ' (18 ธ.ค. 2569): a course whose 4.1 marks and 4.2 numbers
+    give other PLOs (the book disagrees with itself: the export keeps 4.1 in Mapping PLO and
+    4.2 in Mapping KSEC as printed), a course code one table has and the other has as a twin
+    (a misprint in one of them, MIG-3f-3c-7b), and how a row was inferred."""
+    from ocl_api.extract.mapping import _code_twins, _plo_key
+
+    m = b.parts.get("mapping") or {}
+    rows = {r["course_code"]: r for r in m.get("rows") or []}
+    ks = {r["course_code"]: r for r in m.get("ksec_rows") or []}
+    listed = {
+        re.sub(r"\s+", "", c.get("code_th") or "")
+        for c in (b.parts.get("courses") or {}).get("courses") or []
+    }
+    n41: dict[str, list[str]] = {c: [] for c in rows}
+    n42: dict[str, list[str]] = {c: [] for c in ks}
+    for c, r in rows.items():
+        if (r.get("meta") or {}).get("inferred"):
+            n41[c].append("ไม่มีในตาราง 4.1 · PLO อนุมานจากเลขข้อในตาราง 4.2 ให้ยืนยันกับเล่ม")
+            continue
+        if c in ks and set(ks[c].get("plos") or []) != set(r.get("plos") or []):
+            p41 = _plo_list(sorted(r.get("plos") or [], key=_plo_key))
+            p42 = _plo_list(sorted(ks[c].get("plos") or [], key=_plo_key))
+            note = f"4.1 ≠ 4.2: ตาราง 4.1 ให้ {p41} แต่ตาราง 4.2 ให้ {p42} ให้ยืนยันกับเล่ม"
+            n41[c].append(note)
+            n42[c].append(note)
+    only41 = sorted(c for c in rows if c not in ks and not rows[c]["meta"].get("inferred"))
+    only42 = sorted(c for c in ks if c not in rows)
+
+    def where(code: str) -> str:
+        return "อยู่ในรายการรายวิชา" if code in listed else "ไม่อยู่ในรายการรายวิชา"
+
+    for c42 in only42:
+        for c41 in only41:
+            if _code_twins(c41, c42):
+                note = (
+                    f"รหัสอาจพิมพ์ผิด: ตาราง 4.1 มี {c41} ({where(c41)}) · ตาราง 4.2 มี {c42} "
+                    f"({where(c42)}) ให้ยืนยันรหัสที่ถูกกับเล่ม"
+                )
+                n41[c41].append(note)
+                n42[c42].append(note)
+    j = " · ".join
+    return {c: j(v) for c, v in n41.items() if v}, {c: j(v) for c, v in n42.items() if v}
+
+
 def rows_mapping_plo(b: Book) -> Iterator[dict[str, Any]]:
+    review = mapping_review(b)[0]
     for r in (b.parts.get("mapping") or {}).get("rows") or []:
         for plo in r.get("plos") or []:
             yield {
@@ -374,11 +438,13 @@ def rows_mapping_plo(b: Book) -> Iterator[dict[str, Any]]:
                 "course_name": cell(r.get("course_name")),
                 "group": cell(r.get("group")),
                 "plo": cell(plo),
+                "review": review.get(r.get("course_code"), ""),
                 **meta_cols(r.get("meta")),
             }
 
 
 def rows_mapping_ksec(b: Book) -> Iterator[dict[str, Any]]:
+    review = mapping_review(b)[1]
     for r in (b.parts.get("mapping") or {}).get("ksec_rows") or []:
         for column, codes in (r.get("by_column") or {}).items():
             for code in codes or []:
@@ -389,6 +455,7 @@ def rows_mapping_ksec(b: Book) -> Iterator[dict[str, Any]]:
                     "group": cell(r.get("group")),
                     "column": cell(column),
                     "ksec_code": cell(code),
+                    "review": review.get(r.get("course_code"), ""),
                     **meta_cols(r.get("meta")),
                 }
 
@@ -514,7 +581,7 @@ LABELS: dict[str, str] = {
     "description_th": "คำอธิบาย (ไทย)", "description_en": "คำอธิบาย (อังกฤษ)",
     "code_th": "รหัสวิชา (ไทย)", "code_en": "รหัสวิชา (อังกฤษ)", "credit_text": "หน่วยกิต (ตามเล่ม)",
     "lecture": "ชั่วโมงบรรยาย", "lab": "ชั่วโมงปฏิบัติ", "self_study": "ชั่วโมงศึกษาด้วยตนเอง",
-    "module": "ชุดวิชา", "prerequisite": "วิชาบังคับก่อน", "note": "หมายเหตุ",
+    "module": "ชุดวิชา", "prerequisite": "วิชาบังคับก่อน", "note": "หมายเหตุ", "review": "หมายเหตุให้ผู้ตรวจ",
     "course_code": "รหัสวิชา", "course_name": "ชื่อวิชา", "column": "คอลัมน์ในตาราง",
     "ksec_code": "รหัส KSEC", "status": "สถานภาพหลักสูตร",
     "start_semester": "ภาคการศึกษาที่เริ่มใช้", "start_year": "ปีการศึกษาที่เริ่มใช้",
@@ -566,13 +633,13 @@ SHEETS: list[Sheet] = [
     Sheet("รายวิชา", rows_courses, [
         "code_th", "code_en", "name_th", "name_en", "credit_text", "credits", "lecture", "lab",
         "self_study", "group", "module", "prerequisite", "description_th", "description_en",
-        "note", *META], "1 รายวิชา ส่วนที่ 8", {"group": "หมวด/กลุ่มวิชา"}),
+        "note", "review", *META], "1 รายวิชา ส่วนที่ 8", {"group": "หมวด/กลุ่มวิชา"}),
     Sheet("Mapping PLO", rows_mapping_plo, [
-        "course_code", "course_name", "group", "plo", *META],
+        "course_code", "course_name", "group", "plo", "review", *META],
           "1 คู่ รายวิชา × PLO ที่เล่มทำเครื่องหมาย (Curriculum Mapping 4.1) ส่วนที่ 9",
           {"group": "หมวด/กลุ่มวิชา"}),
     Sheet("Mapping KSEC", rows_mapping_ksec, [
-        "course_code", "course_name", "group", "column", "ksec_code", *META],
+        "course_code", "course_name", "group", "column", "ksec_code", "review", *META],
           "1 คู่ รายวิชา × รหัส KSEC (Curriculum Mapping 4.2)", {"group": "หมวด/กลุ่มวิชา"}),
     Sheet("การอนุมัติ", rows_approval, [
         "status", "start_semester", "start_year", "previous_program", "previous_year",
@@ -587,7 +654,7 @@ SHEETS: list[Sheet] = [
 WRAP = {
     "description_th", "description_en", "text", "message", "value", "institutions_text",
     "degrees", "path", "other_wording", "course_codes", "resolution", "name", "name_th",
-    "name_en", "course_name", "teacher", "label", "row_is",
+    "name_en", "course_name", "teacher", "label", "row_is", "review",
 }  # fmt: skip
 _BAD_NAME = re.compile(r'[\\/:*?"<>|\[\]]')
 _HEAD_FILL = PatternFill("solid", fgColor="DDE7F3")
@@ -636,6 +703,8 @@ def _write_table(
             if isinstance(cell_.value, str):
                 cell_.data_type = "s"  # "=..." stays text, never a formula
             fill = _FILLS.get(cell_.value) if c in ("confidence", "status") else None
+            if c == "review" and cell_.value:
+                fill = _FILLS["warn"]
             if fill is not None:
                 cell_.fill = fill
     for i, c in enumerate(columns, 1):
@@ -674,7 +743,7 @@ def write_workbook(book: Book, path: str | Path) -> dict[str, int]:
             "row_is": "แถว 1 = ชื่อคอลัมน์ภาษาไทย · แถว 2 = key สำหรับนำเข้าระบบ · "
             "คอลัมน์แรก curriculum_ref = เลข 14 หลักหน้าชื่อไฟล์ ใช้เป็น foreign key · ค่าที่เป็นรายการคั่นด้วย "
             "' | ' · ความมั่นใจ/หน้าในเล่ม/สกัดโดย (parser หรือ llm)/ค่าอนุมาน มาจากตัวสกัด · "
-            "สีส้ม = ความมั่นใจต่ำ · สีแดง = ผลตรวจไม่ผ่าน · สีเหลือง = เตือน",
+            "สีส้ม = ความมั่นใจต่ำ · สีแดง = ผลตรวจไม่ผ่าน · สีเหลือง = เตือน หรือมีหมายเหตุให้ผู้ตรวจ",
         }
     )
     _write_table(guide, GUIDE_COLUMNS, guide_rows, {})

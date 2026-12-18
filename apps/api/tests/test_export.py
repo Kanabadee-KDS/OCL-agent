@@ -248,3 +248,76 @@ def test_cli_export(tmp_path: Path, capsys) -> None:
     assert "1 workbook(s)" in out and "b.xlsx" in out and "รายวิชา 4" in out
     assert (tmp_path / "o" / "b.xlsx").is_file()
     assert main(["export", str(tmp_path / "empty"), "--out", str(tmp_path / "o2")]) == 2
+
+
+def test_mapping_sheets_carry_notes_for_the_reviewer(tmp_path: Path) -> None:
+    """18 ธ.ค. 2569 (customer delivery): a course whose 4.1 marks and 4.2 numbers disagree, a
+    course code misprinted in one of the two tables (MIG-3f-3c-7b) and an inferred row each get
+    a note in 'หมายเหตุให้ผู้ตรวจ' on both mapping sheets, highlighted; agreeing rows get none."""
+    d = tmp_path / "b" / "extract"
+    d.mkdir(parents=True)
+
+    def k(code: str, plos: list[str], inferred: bool = False) -> dict:
+        meta = {**META, "inferred": inferred}
+        return {"course_code": code, "course_name": "", "group": "", "plos": plos, "meta": meta,
+                "by_column": {p.replace("PLO", "K"): [p.replace("PLO", "K") + "-1"] for p in plos}}  # fmt: skip
+
+    parts = {
+        "courses": {
+            "courses": [
+                {"code_th": "คม101", "name_th": "เคมี 1", "meta": META},
+                {"code_th": "คม102", "name_th": "2.2.3.8 ชุดวิชาเคมี (Chem) เคมี 2", "meta": META},
+                {"code_th": "สคศ101", "name_th": "สังคม", "meta": META},
+            ]
+        },
+        "mapping": {
+            "rows": [
+                k("คม101", ["PLO1"]),
+                k("คม102", ["PLO1", "PLO2"]),
+                k("สคศ101", ["PLO1"]),
+                k("คม103", ["PLO3"], inferred=True),
+            ],  # fmt: skip
+            "ksec_rows": [
+                k("คม101", ["PLO1"]),
+                k("คม102", ["PLO1", "PLO3"]),
+                k("สคศ111", ["PLO1"]),
+                k("คม103", ["PLO3"]),
+            ],  # fmt: skip
+        },
+    }
+    for key, data in parts.items():
+        (d / f"{key}.json").write_text(json.dumps({"data": data}, ensure_ascii=False), "utf-8")
+    (d / "report.json").write_text(json.dumps({"source": "25000000000001_x.pdf"}), "utf-8")
+    (d / "checks.json").write_text("[]", "utf-8")
+    export([tmp_path], tmp_path / "out")
+    wb = load_workbook(next((tmp_path / "out").glob("*.xlsx")))
+
+    def notes(sheet: str) -> dict[str, str]:
+        ws = wb[sheet]
+        head = [c.value for c in ws[2]]
+        i, j = head.index("course_code"), head.index("review")
+        return {r[i].value: r[j].value for r in ws.iter_rows(min_row=3)}
+
+    plo, ksec = notes("Mapping PLO"), notes("Mapping KSEC")
+    assert plo["คม101"] is None and ksec["คม101"] is None
+    assert (
+        plo["คม102"]
+        == ksec["คม102"]
+        == ("4.1 ≠ 4.2: ตาราง 4.1 ให้ PLO1, PLO2 แต่ตาราง 4.2 ให้ PLO1, PLO3 ให้ยืนยันกับเล่ม")
+    )
+    assert (
+        plo["สคศ101"] == ksec["สคศ111"] and "ตาราง 4.1 มี สคศ101 (อยู่ในรายการรายวิชา)" in plo["สคศ101"]
+    )
+    assert "ตาราง 4.2 มี สคศ111 (ไม่อยู่ในรายการรายวิชา)" in ksec["สคศ111"]
+    assert plo["คม103"].startswith("ไม่มีในตาราง 4.1") and ksec["คม103"] is None
+    # MIG-3f-3c-12 (ทาง ข): a course name that starts with a module heading is flagged
+    ws = wb["รายวิชา"]
+    head = [c.value for c in ws[2]]
+    names = {r[head.index("code_th")].value: r[head.index("review")].value for r in ws.iter_rows(min_row=3)}  # fmt: skip
+    assert names == {"คม101": None, "คม102": "ชื่อวิชาอาจมีหัวข้อชุดวิชาติดมาข้างหน้า ให้ตรวจชื่อกับเล่ม", "สคศ101": None}  # fmt: skip
+    ws = wb["Mapping PLO"]
+    col = [c.value for c in ws[2]].index("review") + 1
+    filled = {
+        ws.cell(r, 2).value: ws.cell(r, col).fill.fgColor.rgb for r in range(3, ws.max_row + 1)
+    }
+    assert filled["คม102"].endswith("FFF2CC") and not filled["คม101"].endswith("FFF2CC")
