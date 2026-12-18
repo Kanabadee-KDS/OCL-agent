@@ -28,8 +28,16 @@ MARKS = {"●", "⚫", "⬤", "!", "✓", "✔", "√", "x", "X", "■", "☑", 
 SYMBOL_MARKS = re.compile(r"(?:⟨sym wingdings:B7⟩\s*)+")
 
 
-def _plo_columns(t: Table) -> tuple[int, dict[int, str]] | None:
-    """Return (header_row_index, {col: 'PLOn'}) for the first row that names PLO columns."""
+# a 4.2 K/S/E/C header cell, also of a Sub-PLO ('K2.1' in 25500091109354 p.84)
+RE_KSEC_SUB_HEADER = re.compile(r"^\s*[KSECL]\s?\d+(?:\.\d+)?\*?\s*$")
+
+
+def _plo_columns(t: Table, ksec: bool = False) -> tuple[int, dict[int, str]] | None:
+    """Return (header_row_index, {col: 'PLOn'}) for the first row that names PLO columns.
+
+    Two PLO cells are needed, so a stray 'PLO1' in another table is no header. A 4.2 table
+    (`ksec`) may hold one PLO when a K/S/E/C header row follows within two rows: the general
+    education table of 25500091109354 p.83 is 'PLO1' over 'K1 S1 E1 C1' (MIG-3f-3c-2)."""
     for i, row in enumerate(t.rows[:4]):
         cols = {
             j: f"PLO{RE_PLO_COL.match(c).group(1)}"
@@ -38,6 +46,11 @@ def _plo_columns(t: Table) -> tuple[int, dict[int, str]] | None:
         }
         if len(cols) >= 2:
             return i, cols
+        if ksec and len(cols) == 1:
+            below = t.rows[i + 1 : i + 3]
+            if any(sum(bool(RE_KSEC_SUB_HEADER.match(c or "")) for c in r) >= 3 for r in below):
+                return i, cols
+            return None
     return None
 
 
@@ -343,7 +356,8 @@ def cell_codes(value: str, letter: str, plo_number: str) -> list[str]:
         if not nums:
             continue
         if len(nums) == 1:
-            nums = [plo_number, nums[0]]
+            # under a Sub-PLO column 'K2.1' item 1 is K2-1-1, as the KSEC list normalises it
+            nums = [*plo_number.split("."), nums[0]]
         code = letter + "-".join(nums)
         if code not in out:
             out.append(code)
@@ -491,7 +505,7 @@ def _split_merged_cells(
     return out
 
 
-RE_GEO_DOMAIN = re.compile(r"^([KSECL])(\d+)?(?:[.\-]\d+)*\*?$")
+RE_GEO_DOMAIN = re.compile(r"^([KSECL])(\d+(?:\.\d+)?)?(?:[.\-]\d+)*\*?$")
 RE_GEO_PLO = re.compile(r"^(?:Sub)?PLO\s?(\d+(?:\.\d+)?)\*?$", re.I)
 RE_GEO_VALUE = re.compile(r"^[\d.,\-–]*\d[\d.,\-–]*$")
 
@@ -544,6 +558,8 @@ def geo_headers(t: Table, header_i: int) -> list[tuple[float, str, str]] | None:
             n = number or written
             if number and written and number.split(".")[0] == written:
                 n = written  # 'K5' under Sub-PLO 'PLO5.1' stays K5, as the KSEC list has it
+            if written and "." in written:
+                n = written  # a Sub-PLO header 'K2.1' says it all (25500091109354 p.84)
             if n:
                 out.append((x, letter, n))
     return out if len(out) >= 4 else None
@@ -627,7 +643,7 @@ def _parse_ksec_geo(
 def parse_ksec_mapping_table(t: Table, carry: dict[str, Any] | None) -> list[dict[str, Any]]:
     """Rows of a 4.2 table. `carry` is the last course of the previous table so a row
     whose course cell is empty (page break / wrapped cell) continues it."""
-    found = _plo_columns(t)
+    found = _plo_columns(t, ksec=True)
     if not found:
         return []
     header_i, plo_cols = found
@@ -696,7 +712,7 @@ def extract_ksec_mapping(doc: Document) -> dict[str, Any]:
     columns: list[str] = []
     carry: dict[str, Any] | None = None
     for t in candidates:
-        found = _plo_columns(t)
+        found = _plo_columns(t, ksec=True)
         if not found:
             continue
         heads = geo_headers(t, found[0])

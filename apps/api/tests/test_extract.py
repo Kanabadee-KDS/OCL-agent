@@ -1913,6 +1913,54 @@ def test_mapping_42_course_code_one_column_right() -> None:
     assert rows == {"มศว191": {"K1": ["K1-1"]}, "มศว193": {"S1": ["S1-2", "S1-3"], "K2": ["K2-1"]}}
 
 
+def test_mapping_42_single_plo_and_sub_plo_tables() -> None:
+    """MIG-3f-3c-2: 25500091109354 splits 4.2 per PLO. p.83 holds only 'PLO1' over 'K1 S1 E1
+    C1' (two PLO cells were required, so the table was skipped); p.84 holds 'PLO2' over Sub-PLO
+    headers 'K2.1 … K2.2', whose items the KSEC list writes K2-1-1 (K2.1-1). A lone 'PLO1'
+    without a K/S/E/C row under it is still no 4.2 header."""
+    from ocl_api.extract.mapping import _plo_columns, cell_codes, extract_mapping
+
+    assert cell_codes("1, 4", "K", "2.1") == ["K2-1-1", "K2-1-4"]
+
+    def page(no: int, plo_rows: list[list[str]], words: list[list], body: list[list[str]]) -> Table:
+        rows = [["ชุดวิชา/รายวิชา", "", "", "", ""], *plo_rows, *body]
+        bands = [[no, 10 * i + 10, 10 * i + 20] for i in range(len(rows))]
+        return Table(rows=rows, page=no, geo={"rows": bands, "words": words})
+
+    p83 = page(
+        83,
+        [["", "PLO1", "", "", ""], ["", "K1", "S1", "E1", "C1"]],
+        [
+            *_geo_words(83, 25, (130, "PLO1")),
+            *_geo_words(83, 35, (100, "K1"), (120, "S1"), (140, "E1"), (160, "C1")),
+            *_geo_words(83, 45, (100, "1"), (120, "1,4"), (160, "1,3")),
+        ],
+        [["มศว191 การเรียนรู้สู่โลก", "1", "1, 4", "", "1, 3"]],
+    )
+    p84 = page(
+        84,
+        [
+            ["", "PLO2", "", "", ""],
+            ["", "PLO2.1", "", "PLO2.2", ""],
+            ["", "K2.1", "S2.1", "K2.2", "S2.2"],
+        ],
+        [
+            *_geo_words(84, 25, (130, "PLO2")),
+            *_geo_words(84, 35, (110, "PLO2.1"), (150, "PLO2.2")),
+            *_geo_words(84, 45, (100, "K2.1"), (120, "S2.1"), (140, "K2.2"), (160, "S2.2")),
+            *_geo_words(84, 55, (100, "1,4"), (160, "1")),
+        ],
+        [["อสส101 แฟชั่นเบื้องต้น", "1, 4", "", "", "1"]],
+    )
+    rows = {r["course_code"]: r["by_column"] for r in extract_mapping(_map_doc(p83, p84)).data["ksec_rows"]}  # fmt: skip
+    assert rows == {
+        "มศว191": {"K1": ["K1-1"], "S1": ["S1-1", "S1-4"], "C1": ["C1-1", "C1-3"]},
+        "อสส101": {"K2.1": ["K2-1-1", "K2-1-4"], "S2.2": ["S2-2-1"]},
+    }
+    stray = Table(rows=[["", "PLO1", ""], ["วิชา", "●", ""]], page=9)
+    assert _plo_columns(stray, ksec=True) is None
+
+
 def _dash_rows(*cells: tuple[str, str]) -> dict:
     """ksec mapping data with one course whose cells under key hold value ('K3', '8-10')."""
     from ocl_api.extract.mapping import _note_dashes, cell_codes
