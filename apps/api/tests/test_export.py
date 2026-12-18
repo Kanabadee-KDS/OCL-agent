@@ -321,3 +321,56 @@ def test_mapping_sheets_carry_notes_for_the_reviewer(tmp_path: Path) -> None:
         ws.cell(r, 2).value: ws.cell(r, col).fill.fgColor.rgb for r in range(3, ws.max_row + 1)
     }
     assert filled["คม102"].endswith("FFF2CC") and not filled["คม101"].endswith("FFF2CC")
+
+
+def test_unknown_ksec_code_and_carried_module_are_flagged(tmp_path: Path) -> None:
+    """MIG-3f-3c-7e: a 4.2 code the KSEC table does not have gets a note on its own row.
+    MIG-3f-3c-13: a course whose module disagrees with the one module listing it takes that
+    module, the parser's value kept in the note; a course no module lists stays as it is."""
+    d = tmp_path / "b" / "extract"
+    d.mkdir(parents=True)
+    km = {**META}
+    parts = {
+        "ksec": {"codes": ["K1-1"], "plos": []},
+        "modules": {"modules": [{"name_th": "วิทยาศาสตร์พื้นฐาน 1", "course_codes": ["คณ115"]}]},
+        "courses": {
+            "courses": [
+                {"code_th": "คณ115", "module": "ชุดวิชาวิถีชีวิตที่ชาญฉลาด (Smart Life)", "meta": km},
+                {"code_th": "มศว291", "module": "ชุดวิชาวิถีชีวิตที่ชาญฉลาด (Smart Life)", "meta": km},
+            ]
+        },
+        "mapping": {
+            "rows": [],
+            "ksec_rows": [
+                {
+                    "course_code": "คณ115",
+                    "plos": ["PLO1"],
+                    "meta": km,
+                    "by_column": {"K1": ["K1-1", "K1-7"]},
+                },  # fmt: skip
+            ],
+        },
+    }
+    for key, data in parts.items():
+        (d / f"{key}.json").write_text(json.dumps({"data": data}, ensure_ascii=False), "utf-8")
+    (d / "report.json").write_text(json.dumps({"source": "25000000000002_x.pdf"}), "utf-8")
+    (d / "checks.json").write_text("[]", "utf-8")
+    export([tmp_path], tmp_path / "out")
+    wb = load_workbook(next((tmp_path / "out").glob("*.xlsx")))
+
+    def table(sheet: str) -> list[dict]:
+        ws = wb[sheet]
+        head = [c.value for c in ws[2]]
+        return [dict(zip(head, (c.value for c in r), strict=True)) for r in ws.iter_rows(min_row=3)]
+
+    ks = {r["ksec_code"]: r["review"] for r in table("Mapping KSEC")}
+    assert ks == {
+        "K1-1": None,
+        "K1-7": "รหัส K1-7 ไม่มีในตาราง KSEC หมวดที่ 3 (sheet KSEC) ให้ตรวจกับเล่ม",
+    }
+    cs = {r["code_th"]: (r["module"], r["review"]) for r in table("รายวิชา")}
+    assert cs["คณ115"] == (
+        "วิทยาศาสตร์พื้นฐาน 1",
+        "ชุดวิชาแก้ตาม sheet ชุดวิชา (หมวดรายวิชาอ่านได้ 'ชุดวิชาวิถีชีวิตที่ชาญฉลาด (Smart Life)') ให้ยืนยันกับเล่ม",
+    )
+    assert cs["มศว291"] == ("ชุดวิชาวิถีชีวิตที่ชาญฉลาด (Smart Life)", None)

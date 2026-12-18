@@ -353,8 +353,41 @@ def course_review(c: dict[str, Any]) -> str:
     return ""
 
 
-def rows_courses(b: Book) -> Iterator[dict[str, Any]]:
+def _module_key(name: str | None) -> str:
+    return re.sub(r"\s+|\(.*?\)|^ชุด(?:รายวิชา|วิชา)?", "", name or "")
+
+
+def module_fixes(b: Book) -> dict[str, tuple[str, str]]:
+    """Courses whose module disagrees with the one module that lists them: {code: (module from
+    sheet ชุดวิชา, note)}. The course parser keeps the last module heading it read, so when a
+    heading runs into a course line it carries the previous module on (183 courses in 12
+    books, e.g. 25600091100491 คณ115 'Smart Life' of general education instead of
+    'วิทยาศาสตร์พื้นฐาน 1'); the module part lists each module's own course codes and agreed
+    wherever looked at (MIG-3f-3c-13). Two owners, or none, leave the course as it is."""
+    owners: dict[str, list[str]] = {}
+    for m in (b.parts.get("modules") or {}).get("modules") or []:
+        for code in m.get("course_codes") or []:
+            owners.setdefault(re.sub(r"\s+", "", code), []).append(m.get("name_th") or "")
+    out: dict[str, tuple[str, str]] = {}
     for c in (b.parts.get("courses") or {}).get("courses") or []:
+        code, mod = re.sub(r"\s+", "", c.get("code_th") or ""), c.get("module")
+        own = owners.get(code) or []
+        if not mod or len(set(own)) != 1:
+            continue
+        k, ko = _module_key(mod), _module_key(own[0])
+        if k and ko and (k == ko or k in ko or ko in k):
+            continue
+        out[code] = (
+            own[0],
+            f"ชุดวิชาแก้ตาม sheet ชุดวิชา (หมวดรายวิชาอ่านได้ '{cell(mod)}') ให้ยืนยันกับเล่ม",
+        )
+    return out
+
+
+def rows_courses(b: Book) -> Iterator[dict[str, Any]]:
+    fixes = module_fixes(b)
+    for c in (b.parts.get("courses") or {}).get("courses") or []:
+        fix = fixes.get(re.sub(r"\s+", "", c.get("code_th") or ""))
         h = c.get("hours") or {}
         yield {
             **b.key(),
@@ -368,12 +401,12 @@ def rows_courses(b: Book) -> Iterator[dict[str, Any]]:
             "lab": cell(h.get("lab")),
             "self_study": cell(h.get("self")),
             "group": cell(c.get("group")),
-            "module": cell(c.get("module")),
+            "module": cell(fix[0] if fix else c.get("module")),
             "prerequisite": cell(c.get("prerequisite")),
             "description_th": cell(c.get("description_th")),
             "description_en": cell(c.get("description_en")),
             "note": cell((c.get("meta") or {}).get("note")),
-            "review": course_review(c),
+            "review": " · ".join(n for n in (course_review(c), fix[1] if fix else "") if n),
             **meta_cols(c.get("meta")),
         }
 
@@ -445,9 +478,15 @@ def rows_mapping_plo(b: Book) -> Iterator[dict[str, Any]]:
 
 def rows_mapping_ksec(b: Book) -> Iterator[dict[str, Any]]:
     review = mapping_review(b)[1]
+    # MIG-3f-3c-7e: a 4.2 number the KSEC table of chapter 3 does not have (50 books; the
+    # check only said so per book) is flagged on its own row
+    known = set((b.parts.get("ksec") or {}).get("codes") or [])
     for r in (b.parts.get("mapping") or {}).get("ksec_rows") or []:
         for column, codes in (r.get("by_column") or {}).items():
             for code in codes or []:
+                notes = [review.get(r.get("course_code"), "")]
+                if known and code not in known:
+                    notes.insert(0, f"รหัส {code} ไม่มีในตาราง KSEC หมวดที่ 3 (sheet KSEC) ให้ตรวจกับเล่ม")
                 yield {
                     **b.key(),
                     "course_code": cell(r.get("course_code")),
@@ -455,7 +494,7 @@ def rows_mapping_ksec(b: Book) -> Iterator[dict[str, Any]]:
                     "group": cell(r.get("group")),
                     "column": cell(column),
                     "ksec_code": cell(code),
-                    "review": review.get(r.get("course_code"), ""),
+                    "review": " · ".join(n for n in notes if n),
                     **meta_cols(r.get("meta")),
                 }
 
