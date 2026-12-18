@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import base64
 from pathlib import Path
+from types import SimpleNamespace
 
 import pymupdf
 import pytest
@@ -316,3 +317,51 @@ def test_pdf_table_geo_skips_thai_words_and_maps_wingdings(tmp_path: Path) -> No
     assert geo["rows"] == [[7, 0, 50], [7, 0, 50]], "an all-merged row keeps the band above"
     assert [w[4] for w in geo["words"]] == ["1,2", "●"]
     assert geo["words"][0] == [7, 110, 130, 15, "1,2"]
+
+
+def test_ruled_table_missed_by_layout_model(tmp_path: Path, monkeypatch) -> None:
+    """MIG-3f-3c-3: PyMuPDF's layout model can miss a fully ruled table (25510091108027
+    pp.74-81); a page with that many rules is read again without it. A page with few rules
+    is not, and a reader already set to use_layout=False is left as it is."""
+    from ocl_api.ingest import pdf_reader
+
+    f = tmp_path / "ruled.pdf"
+    doc = pymupdf.open()
+    page = doc.new_page(width=595, height=842)
+    rows = [["Course", "PLO1", "PLO2", "PLO3"], ["ABC101", "1", "", "2"], ["ABC102", "", "3", ""]]
+    for i, row in enumerate(rows):
+        for j, cell in enumerate(row):
+            r = pymupdf.Rect(72 + j * 100, 100 + i * 22, 172 + j * 100, 122 + i * 22)
+            for a, b in ((r.tl, r.tr), (r.bl, r.br), (r.tl, r.bl), (r.tr, r.br)):
+                page.draw_line(a, b, color=(0, 0, 0), width=0.5)
+            page.insert_text((r.x0 + 4, r.y1 - 7), cell, fontsize=9)
+    doc.save(str(f))
+    doc.close()
+
+    calls: list[dict] = []
+    real = pymupdf.Page.find_tables
+
+    def layout_blind(self, *args, **kw):
+        calls.append(kw)
+        if kw.get("use_layout", True):
+            return SimpleNamespace(tables=[])  # nothing, as the model does on such pages
+        return real(self, *args, **kw)
+
+    monkeypatch.setattr(pymupdf.Page, "find_tables", layout_blind)
+    read = PdfReader(f, tmp_path / "assets", ocr=False).read()
+    assert [t.rows for t in read.blocks if isinstance(t, Table)] == [rows]
+    assert any("without the layout model" in n for n in read.notes)
+
+    calls.clear()
+    monkeypatch.setattr(pdf_reader, "MIN_RULES", 10_000)
+    assert not [
+        b for b in PdfReader(f, tmp_path / "a2", ocr=False).read().blocks if isinstance(b, Table)
+    ]
+    assert calls == [{}]
+
+    calls.clear()
+    monkeypatch.setattr(pdf_reader, "MIN_RULES", 40)
+    off = PdfReader(f, tmp_path / "a3", ocr=False)
+    off.find_tables_kwargs = {"use_layout": False}
+    assert [b.rows for b in off.read().blocks if isinstance(b, Table)] == [rows]
+    assert calls == [{"use_layout": False}]

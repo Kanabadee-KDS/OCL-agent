@@ -412,6 +412,17 @@ class PdfReader:
         words: list[tuple] | None = None
         try:
             found = page.find_tables(**self.find_tables_kwargs)
+            if (
+                not found.tables
+                and self.find_tables_kwargs.get("use_layout", True)
+                and rule_count(page) >= MIN_RULES
+            ):
+                # MIG-3f-3c-3: PyMuPDF 2.x lets its layout model pick the table areas first and
+                # it can miss a fully ruled table (25510091108027 pp.74-81, 26 columns, same
+                # rules as p.73 which it finds); the ruling alone then still finds it
+                found = page.find_tables(**{**self.find_tables_kwargs, "use_layout": False})
+                if found.tables:
+                    self.notes.append(f"page {pno}: tables found without the layout model")
         except Exception as e:  # pragma: no cover - defensive, PyMuPDF internals
             self.notes.append(f"page {pno}: find_tables failed: {e}")
             return out
@@ -577,6 +588,22 @@ RE_GEO_WORD = re.compile(
     r"|⟨sym [^⟩]+⟩|[^\w]{1,3}|x)$",
     re.I,
 )
+
+
+# a page with this many rule segments is ruled like a table (MIG-3f-3c-3: in the 60 migration
+# books the layout model missed 16 such pages, 6 of them 4.2 tables)
+MIN_RULES = 40
+
+
+def rule_count(page: pymupdf.Page) -> int:
+    """Line segments and hairline rectangles (< 2 pt thick) drawn on the page: what a ruled
+    table is drawn with (Word writes each rule as a thin filled rectangle)."""
+    n = 0
+    for d in page.get_drawings():
+        for item in d["items"]:
+            if item[0] == "l" or (item[0] == "re" and min(item[1].width, item[1].height) < 2):
+                n += 1
+    return n
 
 
 def table_geo(pno: int, bbox: pymupdf.Rect, row_cells: list[list], words: list[tuple]) -> dict:
